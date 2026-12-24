@@ -47,6 +47,12 @@ PAPER_BLUR_RULE = (
     "不出现任何可辨认、可读的具体文字内容；即使下方描述提到具体字样或清晰字体，也一律按模糊不可读呈现。"
 )
 
+# 电子 / 屏幕类道具（手机、电脑、电视、相机等）：仍做三视图，另加黑屏 + 无商业 logo 规则
+ELECTRONIC_RULE = (
+    "电子屏幕与标识：所有屏幕一律处于黑屏关闭状态，不显示任何画面、文字、图标、数字、界面或壁纸；"
+    "机身、屏幕、配件及包装上不出现任何商业品牌、logo、商标、品牌名称或可辨认的标识，无法回避时做模糊或不显示处理。"
+)
+
 # 场景：加在整段最前面
 SCENE_RULE = (
     "观察者位于场景正前方入口开阔处，微俯 15–25° 广角镜头，强纵深感，空间向四周延展放大，通透空旷，"
@@ -67,12 +73,24 @@ PAPER_HINTS = (
 )
 
 
+# 电子 / 屏幕类道具候选词（只看道具名，仅提示；是否加黑屏+无 logo 规则由 AI 判断）
+ELECTRONIC_HINTS = (
+    "手机", "电话", "平板", "电脑", "笔记本", "显示器", "屏幕", "电视", "相机", "摄像", "摄像头", "监控",
+    "投影", "打印机", "复印机", "扫描", "收音机", "录音", "音响", "音箱", "耳机", "遥控", "计算器",
+    "路由", "交换机", "服务器", "U盘", "硬盘", "充电", "电池", "电子表", "手表", "手环", "游戏机",
+    "键盘", "鼠标", "无人机", "对讲", "刷卡机", "收银机", "取款机", "验钞", "监护仪", "心电图",
+    "检测仪", "彩超", "播放器", "扩音器", "喇叭",
+)
+
+
 def guess_prop_type(name: str, prompt: str = ""):
-    """给 --list-props 的疑似标签（只看道具名，仅提示；是否跳过由 AI 逐条判断）。
-    只有纸张/平面类才可能不做三视图，其余道具（含球体、圆柱等）一律照做三视图。"""
+    """给 --list-props 的疑似标签（只看道具名，仅提示；是否免三视图 / 加电子规则由 AI 逐条判断）。
+    只有纸张/平面类才可能不做三视图，其余道具（含球体、圆柱、电子类等）一律照做三视图。"""
     name = str(name or "")
     tags = []
-    if any(k in name for k in PAPER_HINTS if not (k == "书" and "书包" in name)):
+    if any(k in name for k in ELECTRONIC_HINTS):
+        tags.append("疑似电子/屏幕")
+    elif any(k in name for k in PAPER_HINTS if not (k == "书" and "书包" in name)):
         tags.append("疑似纸张/平面")
     return tags
 
@@ -80,15 +98,15 @@ def guess_prop_type(name: str, prompt: str = ""):
 PAPER_ACTIONS = ("paper-blur", "paper-blur-remove-layout", "paper-remove-layout")
 
 
-def parse_skip_specs(specs):
-    """把 --skip-three-view 的多个值展开为 {ID 或 名称: 原因}。"""
+def parse_skip_specs(specs, default_reason="纸张/平面类，无需三视图"):
+    """把 --skip-three-view / --electronics 的多个值展开为 {ID 或 名称: 原因}。"""
     out = {}
     for chunk in specs or []:
         for item in re.split(r"[,，\n]+", chunk or ""):
             item = item.strip()
             if not item:
                 continue
-            key, reason = item, "纸张/平面类，无需三视图"
+            key, reason = item, default_reason
             for sep in ("=", "：", ":"):
                 if sep in item:
                     k, r = item.split(sep, 1)
@@ -357,10 +375,12 @@ def modify_character(prompt: str):
     return _char_result(new, "append-composition-fallback", acc_warn, ["未找到旧构图段，已直接追加【构图】"])
 
 
-def modify_prop(prompt: str, paper_reason: str = ""):
+def modify_prop(prompt: str, paper_reason: str = "", elec_reason: str = ""):
     """paper_reason 非空（或原文已带 PAPER_BLUR_RULE）= 纸张/平面类道具：
     不做三视图、不加三视图排版段；把「文字模糊」规则放到整段最前面。
-    若原文之前加过三视图排版段，则把那一段移除。其余道具（含球体等）照旧做三视图。"""
+    若原文之前加过三视图排版段，则把那一段移除。
+    elec_reason 非空（或原文已带 ELECTRONIC_RULE）= 电子/屏幕类道具：仍做三视图，
+    并在三视图排版段后面加一条电子规则（屏幕黑屏、不出现商业 logo）。其余道具照旧做三视图。"""
     p = prompt or ""
     has_blur = PAPER_BLUR_RULE in p
 
@@ -389,7 +409,21 @@ def modify_prop(prompt: str, paper_reason: str = ""):
             warns.append("原文含“清晰可读 / 字样”等清晰文字描述，已由开头文字模糊规则覆盖；若出图仍清晰可手动删掉原文对应句")
         return body, action, warns
 
+    has_elec = ELECTRONIC_RULE in p
+    need_elec = bool(elec_reason) or has_elec
+    add_elec = need_elec and not has_elec
+    elec_warn = []
+    if elec_reason:
+        elec_warn.append(f"电子/屏幕类道具（{elec_reason}）：屏幕黑屏、不出现任何商业品牌 logo")
+    if add_elec:
+        elec_warn.append("已加电子屏幕规则（黑屏、无品牌 logo）")
+    elif has_elec and elec_reason:
+        elec_warn.append("原提示词已含电子屏幕规则，未重复添加")
+
     if PROP_RULE in p:
+        if add_elec:
+            new = p.replace(PROP_RULE, PROP_RULE + "\n" + ELECTRONIC_RULE, 1)
+            return new, "add-electronic-rule", elec_warn
         return p, "already-applied", []
     body = p.lstrip("\n")
 
@@ -401,8 +435,14 @@ def modify_prop(prompt: str, paper_reason: str = ""):
             removed.append(phrase)
     body = clean_punct(body)
 
-    new = PROP_RULE + "\n" + body
-    return new, "prepend-layout-paragraph", (["已清理冲突禁止项：" + "、".join(removed)] if removed else [])
+    if add_elec:
+        new = PROP_RULE + "\n" + ELECTRONIC_RULE + "\n" + body
+        action = "prepend-layout-electronic"
+    else:
+        new = PROP_RULE + "\n" + body
+        action = "prepend-layout-paragraph"
+    warns = (["已清理冲突禁止项：" + "、".join(removed)] if removed else []) + (elec_warn if add_elec else [])
+    return new, action, warns
 
 
 def modify_scene(prompt: str):
@@ -466,6 +506,8 @@ ACTION_LABELS = {
     "skipped-placeholder": "跳过（占位/无法识别）",
     "already-applied": "已是新版，跳过",
     "prepend-layout-paragraph": "开头加三视图排版段",
+    "prepend-layout-electronic": "开头加三视图 + 电子屏幕规则",
+    "add-electronic-rule": "已有三视图段，补加电子屏幕规则",
     "replace-standing-line": "替换旧站位句",
     "prepend-scene-rule": "开头加机位段",
     "paper-blur": "纸张类：加文字模糊段（不做三视图）",
@@ -482,6 +524,8 @@ ACTION_DESC = {
     "skipped-placeholder": "提示词过短或不像人物设定（疑似占位），保持原样",
     "already-applied": "已经是新版提示词，无需改动",
     "prepend-layout-paragraph": "在整段最前面加上「三视图排版」段，并清理了冲突的禁止项",
+    "prepend-layout-electronic": "在整段最前面加上「三视图排版」段，紧接一条「电子屏幕与标识」规则（屏幕黑屏、不出现商业品牌 logo），并清理冲突的禁止项",
+    "add-electronic-rule": "原提示词已有三视图排版段，在它后面补上「电子屏幕与标识」规则（屏幕黑屏、不出现商业品牌 logo）",
     "replace-standing-line": "把开头的旧站位短句替换成规则里的长机位段",
     "prepend-scene-rule": "在整段最前面加上机位段「观察者位于场景正前方入口开阔处…」",
     "paper-blur": "纸张/平面类道具不做三视图；在整段最前面加「文字处理」规则：纸面文字全部模糊虚化，只保留隐约字体轮廓，不出现可辨认的具体内容",
@@ -681,6 +725,7 @@ def build_markdown_report(ctx: dict) -> str:
     unchanged = len(records) - changed
     att = [r for r in records if attention_reasons(r)]
     paper_items = [r for r in records if r.get("paper")]
+    elec_items = [r for r in records if r.get("elec")]
     norm = ctx["norm"]
 
     s = []
@@ -701,6 +746,7 @@ def build_markdown_report(ctx: dict) -> str:
     A(f"| 未改动 | {unchanged} |")
     A(f"| 需人工确认 | {len(att)} |")
     A(f"| 纸张类道具（免三视图 + 文字模糊） | {len(paper_items)} |")
+    A(f"| 电子类道具（黑屏 + 无品牌 logo） | {len(elec_items)} |")
     if norm["rows"]:
         A(f"| 规范化（字面 \\\\n / \\\\t 还原） | {norm['rows']} 条，共 {norm['hits']} 处 |")
     A("")
@@ -756,8 +802,30 @@ def build_markdown_report(ctx: dict) -> str:
             A(f"| {n} | {r['name']} | `{r['id']}` | {r.get('skip_reason', '') or '—'} | {done} |")
     A("")
 
-    # 四、逐条对比
-    A("## 四、逐条改动对比")
+    # 四、电子类道具
+    A(f"## 四、电子/屏幕类道具：黑屏 + 无品牌 logo（{len(elec_items)} 条）")
+    A("")
+    if not elec_items:
+        tip = "（本次未指定 `--electronics`，未加电子屏幕规则）" if not ctx.get("elec_requested") else "无。"
+        A(tip)
+    else:
+        A("手机、电脑、电视、相机、U 盘等电子类道具**仍做三视图**，另加一条「电子屏幕与标识」规则："
+          "所有屏幕一律黑屏关闭，不显示任何画面、文字、图标、数字或界面；机身、屏幕、配件及包装上不出现任何商业品牌、logo、商标或可辨认标识。")
+        A("")
+        A("| # | 名称 | ID | 判断理由 | 处理结果 |")
+        A("| ---: | --- | --- | --- | --- |")
+        done_map = {
+            "prepend-layout-electronic": "已加三视图 + 电子屏幕规则",
+            "add-electronic-rule": "原有三视图段，已补加电子屏幕规则",
+            "already-applied": "已是电子处理模式，未改动",
+        }
+        for n, r in enumerate(elec_items, 1):
+            done = done_map.get(r["action"], label_of(r))
+            A(f"| {n} | {r['name']} | `{r['id']}` | {r.get('elec_reason', '') or '—'} | {done} |")
+    A("")
+
+    # 五、逐条对比
+    A("## 五、逐条改动对比")
     A("")
     A("> 对比块里 `-` 开头是**修改前**，`+` 开头是**修改后**；不带符号的行是未变化的上下文，`⋯ 中间 N 行未变` 表示省略的相同内容。"
       "原提示词里若含字面 `\\n`，对比时按真实换行展开对齐。")
@@ -787,9 +855,9 @@ def build_markdown_report(ctx: dict) -> str:
             A(diff_md(r["diff"]))
             A("")
 
-    # 五、未改动
+    # 六、未改动
     fixed = [r for r in records if not r["changed"] and not r.get("paper")]
-    A(f"## 五、未改动条目（{len(fixed)} 条）")
+    A(f"## 六、未改动条目（{len(fixed)} 条）")
     A("")
     if not fixed:
         A("无。")
@@ -941,6 +1009,7 @@ def build_html_report(ctx: dict) -> str:
     unchanged = len(records) - changed
     att = [r for r in records if attention_reasons(r)]
     paper_items = [r for r in records if r.get("paper")]
+    elec_items = [r for r in records if r.get("elec")]
     norm = ctx["norm"]
 
     parts = []
@@ -964,6 +1033,7 @@ def build_html_report(ctx: dict) -> str:
     A('<a href="#overview">总览</a>')
     A(f'<a href="#attention">需人工确认 {len(att)}</a>')
     A(f'<a href="#paper">纸张类 {len(paper_items)}</a>')
+    A(f'<a href="#elec">电子类 {len(elec_items)}</a>')
     for kind in KIND_ORDER:
         if per.get(kind):
             n = sum(1 for r in records if r["kind"] == kind and r["changed"])
@@ -983,6 +1053,9 @@ def build_html_report(ctx: dict) -> str:
     if paper_items:
         A(f'<p style="color:var(--muted);font-size:13px;margin:0 0 10px">纸张类道具（不做三视图 + 文字模糊）：'
           f'<b>{len(paper_items)}</b> 条，见 <a href="#paper">该清单</a>。</p>')
+    if elec_items:
+        A(f'<p style="color:var(--muted);font-size:13px;margin:0 0 10px">电子类道具（黑屏 + 无品牌 logo）：'
+          f'<b>{len(elec_items)}</b> 条，见 <a href="#elec">该清单</a>。</p>')
     if norm["rows"]:
         A(f'<p style="color:var(--muted);font-size:13px;margin:0 0 10px">规范化：{norm["rows"]} 条提示词里的字面 '
           f'<code>\\n</code> / <code>\\t</code>（共 {norm["hits"]} 处）已还原为真实换行 / 空格。</p>')
@@ -1034,6 +1107,27 @@ def build_html_report(ctx: dict) -> str:
         A('</tbody></table>')
     A('</section>')
 
+    # 电子类道具
+    A(f'<section id="elec"><h2>电子/屏幕类道具：黑屏 + 无品牌 logo <span class="count">{len(elec_items)} 条</span></h2>')
+    if not elec_items:
+        tip = '（本次未指定 <code>--electronics</code>，未加电子屏幕规则）' if not ctx.get("elec_requested") else '无。'
+        A(f'<p class="empty">{tip}</p>')
+    else:
+        A('<p style="color:var(--muted);font-size:13px;margin:0 0 8px">手机、电脑、电视、相机、U 盘等电子类道具<b>仍做三视图</b>，另加一条「电子屏幕与标识」规则：'
+          '所有屏幕一律黑屏关闭，不显示任何画面、文字、图标、数字或界面；机身、屏幕、配件及包装上不出现任何商业品牌、logo、商标或可辨认标识。</p>')
+        A('<table><thead><tr><th class="n">#</th><th>名称</th><th>ID</th><th>判断理由</th><th>处理结果</th></tr></thead><tbody>')
+        done_map = {
+            "prepend-layout-electronic": "已加三视图 + 电子屏幕规则",
+            "add-electronic-rule": "原有三视图段，已补加电子屏幕规则",
+            "already-applied": "已是电子处理模式，未改动",
+        }
+        for n, r in enumerate(elec_items, 1):
+            done = done_map.get(r["action"], label_of(r))
+            A(f'<tr><td class="n">{n}</td><td>{esc(r["name"])}</td><td><code>{esc(r["id"])}</code></td>'
+              f'<td>{esc(r.get("elec_reason", "") or "—")}</td><td>{esc(done)}</td></tr>')
+        A('</tbody></table>')
+    A('</section>')
+
     # 逐条对比
     A('<section id="changes"><h2>逐条改动对比</h2>')
     A('<div class="toolbar">')
@@ -1081,19 +1175,31 @@ def build_html_report(ctx: dict) -> str:
 def print_prop_list(rows):
     """--list-props：列出全部道具 + 疑似免三视图候选，供 AI 逐条判断。"""
     props = [r for r in rows if isinstance(r, dict) and r.get("kind") == "props"]
-    print(f"道具共 {len(props)} 条。带「疑似纸张/平面」的只是关键词提示，最终是否免三视图由 AI 结合名称与提示词判断（只有纸张/平面类才免三视图，其余一律照做三视图）：")
+    print(f"道具共 {len(props)} 条。标签只是关键词提示，最终由 AI 结合名称与提示词描述判断：")
+    print("- 纸张/平面类（只有正反两面）：用 --skip-three-view 传入 → 不做三视图、改加文字模糊规则")
+    print("- 电子/屏幕类（手机、电脑、电视、相机等）：用 --electronics 传入 → 仍做三视图，另加「屏幕黑屏 + 不出现任何商业 logo」规则")
+    print("- 其余道具一律照做三视图")
     print("ID\t名称\t疑似类型\t当前状态")
-    cand = 0
+    cand_paper = cand_elec = 0
     for r in props:
         name = str(r.get("name") or "")
         body = str(r.get("prompt") or "")
         tags = guess_prop_type(name, body)
-        if tags:
-            cand += 1
-        state = "已是三视图排版" if body.startswith(PROP_RULE) or "三视图排版，专业概念设计展示版式" in body else ""
-        print(f"{r.get('id', '')}\t{name}\t{'/'.join(tags) or '—'}\t{state}")
-    print(f"疑似纸张候选 {cand} 条；其余 {len(props) - cand} 条为立体道具，仍做三视图。")
-    print("确认是纸张/平面类的，用 --skip-three-view \"id1=原因,id2=原因\" 传入（也可用道具名称）；会改加文字模糊规则、不加三视图。")
+        if "疑似纸张/平面" in tags:
+            cand_paper += 1
+        if "疑似电子/屏幕" in tags:
+            cand_elec += 1
+        states = []
+        if PAPER_BLUR_RULE in body:
+            states.append("纸张模式（文字模糊，无三视图）")
+        else:
+            if PROP_RULE in body or "三视图排版，专业概念设计展示版式" in body:
+                states.append("已有三视图排版")
+            if ELECTRONIC_RULE in body:
+                states.append("已有电子屏幕规则")
+        print(f"{r.get('id', '')}\t{name}\t{'/'.join(tags) or '—'}\t{'/'.join(states) or '—'}")
+    print(f"疑似纸张候选 {cand_paper} 条、疑似电子候选 {cand_elec} 条；其余 {len(props) - cand_paper - cand_elec} 条为普通立体道具，仍做三视图。")
+    print("纸张类：--skip-three-view \"id1=原因,id2=原因\"；电子类：--electronics \"id1=原因,id2=原因\"（也可用道具名称；原因不要带逗号）。")
     return 0
 
 
@@ -1109,6 +1215,8 @@ def main(argv=None):
     ap.add_argument("--list-props", action="store_true", help="只列出道具清单与疑似免三视图候选（供 AI 判断），不改写、不写文件")
     ap.add_argument("--skip-three-view", action="append", default=[], metavar="ID[=原因]",
                     help="纸张/平面类道具（不做三视图、改加文字模糊规则）：ID 或名称，多个用逗号分隔，可写 原因；可重复传")
+    ap.add_argument("--electronics", action="append", default=[], metavar="ID[=原因]",
+                    help="电子/屏幕类道具（手机、电脑、电视、相机等）：仍做三视图，另加黑屏 + 不出现任何商业 logo 规则；ID 或名称，多个用逗号分隔，可写 原因；可重复传")
     args = ap.parse_args(argv)
 
     in_path = Path(args.input)
@@ -1127,21 +1235,33 @@ def main(argv=None):
     if args.list_props:
         return print_prop_list(rows)
 
-    skip_entries = parse_skip_specs(args.skip_three_view)
-    skip_map = {}
-    if skip_entries:
+    def resolve_prop_map(entries, flag):
+        if not entries:
+            return {}
         matched = set()
+        result = {}
         for r in rows:
             if not isinstance(r, dict) or r.get("kind") != "props":
                 continue
             for key in (str(r.get("id") or ""), str(r.get("name") or "")):
-                if key and key in skip_entries:
-                    skip_map[str(r.get("id") or "")] = skip_entries[key]
+                if key and key in entries:
+                    result[str(r.get("id") or "")] = entries[key]
                     matched.add(key)
-        missing = [k for k in skip_entries if k not in matched]
+        missing = [k for k in entries if k not in matched]
         if missing:
-            print("以下 --skip-three-view 条目没有匹配到任何道具：" + "、".join(missing), file=sys.stderr)
-            return 2
+            print(f"以下 {flag} 条目没有匹配到任何道具：" + "、".join(missing), file=sys.stderr)
+            raise SystemExit(2)
+        return result
+
+    skip_map = resolve_prop_map(parse_skip_specs(args.skip_three_view), "--skip-three-view")
+    elec_map = resolve_prop_map(
+        parse_skip_specs(args.electronics, "电子/屏幕类道具"), "--electronics"
+    )
+    both = [rid for rid in elec_map if rid in skip_map]
+    if both:
+        names = "、".join(f"{r.get('name', '')}（{r.get('id', '')}）" for r in rows if isinstance(r, dict) and r.get("id") in both)
+        print("同一道具不能同时指定 --skip-three-view 和 --electronics（纸张类不做三视图，电子类要做三视图）：" + names, file=sys.stderr)
+        return 2
 
     global PROP_CONFLICTS
     if args.keep_prop_conflicts:
@@ -1176,7 +1296,8 @@ def main(argv=None):
         elif kind == "props":
             rid = str(row.get("id") or "")
             skip_reason = skip_map.get(rid)
-            new, action, warns = modify_prop(prompt, skip_reason or "")
+            elec_reason = elec_map.get(rid)
+            new, action, warns = modify_prop(prompt, skip_reason or "", elec_reason or "")
         else:
             continue
         rows[i]["prompt"] = new
@@ -1194,6 +1315,9 @@ def main(argv=None):
         if kind == "props" and (rid in skip_map or PAPER_BLUR_RULE in new):
             rec["paper"] = True
             rec["skip_reason"] = skip_map.get(rid, "")
+        if kind == "props" and (rid in elec_map or ELECTRONIC_RULE in new):
+            rec["elec"] = True
+            rec["elec_reason"] = elec_map.get(rid, "")
         if rec["changed"]:
             if row_normed:
                 rec["warns"].insert(0, "已把字面 \\n / \\t 还原成真实换行/空格")
@@ -1229,6 +1353,7 @@ def main(argv=None):
         "total": total,
         "norm": {"rows": norm_rows, "hits": norm_hits},
         "skip_requested": bool(skip_map),
+        "elec_requested": bool(elec_map),
     }
 
     md_path = html_path = None
@@ -1247,7 +1372,8 @@ def main(argv=None):
     print(f"输出：{out_path}")
     print("总数：{} 条（{}）".format(total, " / ".join(f"{k} {v}" for k, v in kind_count.items())))
     paper_items = [r for r in records if r.get("paper")]
-    print(f"已修改 {changed} 条，未改动 {len(records) - changed} 条（其中纸张类免三视图 {len(paper_items)} 条），需人工确认 {len(att)} 条")
+    elec_items = [r for r in records if r.get("elec")]
+    print(f"已修改 {changed} 条，未改动 {len(records) - changed} 条（其中纸张类免三视图 {len(paper_items)} 条、电子类黑屏 {len(elec_items)} 条），需人工确认 {len(att)} 条")
     if paper_items:
         shown = "、".join(
             f"{r['name']}（{r['id']}{'，' + r['skip_reason'] if r.get('skip_reason') else ''}）"
@@ -1255,6 +1381,13 @@ def main(argv=None):
         )
         more = f" … 等共 {len(paper_items)} 条，见报告清单" if len(paper_items) > 10 else ""
         print("纸张类道具（不做三视图 + 文字模糊）：" + shown + more)
+    if elec_items:
+        shown = "、".join(
+            f"{r['name']}（{r['id']}{'，' + r['elec_reason'] if r.get('elec_reason') else ''}）"
+            for r in elec_items[:10]
+        )
+        more = f" … 等共 {len(elec_items)} 条，见报告清单" if len(elec_items) > 10 else ""
+        print("电子类道具（黑屏 + 无品牌 logo）：" + shown + more)
     if norm_rows:
         print(f"规范化：{norm_rows} 条提示词里的字面转义符（\\n / \\t 共 {norm_hits} 处）已还原为真实换行/空格")
 
