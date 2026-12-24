@@ -1,0 +1,16 @@
+# 系统文件
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# 编辑器
+.vscode/
+.idea/
+*.swp
+
+# 临时 / 产物
+*.tmp
+*.log
+__pycache__/
+*.pyc
+dist/

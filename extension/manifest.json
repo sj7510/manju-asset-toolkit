@@ -1,0 +1,13 @@
+{
+  "manifest_version": 3,
+  "name": "漫剧提示词批量工具",
+  "version": "0.2.7",
+  "description": "一键导出/导入项目内全部资产的生图提示词，只改提示词，不动分镜与图片历史。",
+  "minimum_chrome_version": "102",
+  "permissions": ["activeTab", "scripting", "downloads", "storage"],
+  "host_permissions": ["*://photo.colo14.top/*"],
+  "action": {
+    "default_title": "漫剧提示词批量工具",
+    "default_popup": "popup.html"
+  }
+}

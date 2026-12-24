@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <style>
+    :root { color-scheme: light dark; }
+    body {
+      width: 380px; margin: 0; padding: 12px;
+      font: 13px/1.5 -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+    }
+    h1 { font-size: 14px; margin: 0 0 4px; }
+    .head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 4px; }
+    .head h1 { margin: 0; }
+    button.icon {
+      flex: 0 0 auto; width: 28px; height: 26px; padding: 0;
+      display: inline-flex; align-items: center; justify-content: center;
+      border-radius: 6px; color: inherit; opacity: .75;
+    }
+    button.icon:hover:not(:disabled) { opacity: 1; }
+    .hint { margin: 0 0 10px; opacity: .62; font-size: 12px; }
+    .row { display: flex; gap: 8px; margin-bottom: 8px; }
+    button {
+      flex: 1; padding: 8px 10px; border-radius: 8px; cursor: pointer;
+      border: 1px solid rgba(0,0,0,.18); background: rgba(0,0,0,.03);
+      font-size: 13px;
+    }
+    button:hover:not(:disabled) { background: rgba(0,0,0,.07); }
+    button:disabled { opacity: .5; cursor: default; }
+    button.primary { background: #2563eb; border-color: #2563eb; color: #fff; }
+    button.primary:hover:not(:disabled) { background: #1d4ed8; }
+    #log {
+      margin-top: 4px; max-height: 220px; overflow: auto;
+      padding: 8px; border-radius: 8px; background: rgba(0,0,0,.045);
+      font: 12px/1.55 ui-monospace, Consolas, monospace; white-space: pre-wrap; word-break: break-all;
+    }
+    #log:empty::before { content: "日志会显示在这里"; opacity: .45; }
+    .line { padding: 1px 0; }
+    .line.ok { color: #15803d; }
+    .line.err { color: #b91c1c; }
+    .line.dim { opacity: .7; }
+    #file { display: none; }
+    .logbar {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      margin-top: 6px; font-size: 11px; opacity: .65;
+    }
+    .logbar button { flex: 0 0 auto; padding: 2px 8px; font-size: 11px; border-radius: 6px; }
+  </style>
+</head>
+<body>
+  <div class="head">
+    <h1>漫剧提示词批量工具</h1>
+    <button id="diag" class="icon" type="button" title="复制排查日志" aria-label="复制排查日志">
+      <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <rect x="3" y="2.5" width="10" height="11" rx="1.5"></rect>
+        <path d="M5.5 6h5M5.5 8.5h5M5.5 11h3"></path>
+      </svg>
+    </button>
+  </div>
+  <p class="hint">在项目页面（photo.colo14.top）打开本面板。导入只回写提示词，不生成图片、不计费。</p>
+
+  <div class="row">
+    <button id="export" class="primary">导出全部提示词</button>
+  </div>
+  <div class="row">
+    <button id="import" type="button">导入修改并写回</button>
+    <button id="reload" style="flex:0 0 96px">刷新页面</button>
+  </div>
+  <input id="file" type="file" accept=".json,.csv,application/json,text/csv" />
+
+  <div id="log"></div>
+  <div class="logbar">
+    <span id="logstat"></span>
+    <button id="clear" type="button">清空历史</button>
+  </div>
+
+  <script src="injected.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>
