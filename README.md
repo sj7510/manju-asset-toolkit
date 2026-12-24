@@ -52,7 +52,8 @@ python skill/manju-asset-prompt-rewriter/scripts/rewrite_prompts.py "我闺女�
 ## 扩展说明（`extension/`）
 
 - Manifest V3，最低 Chrome 102；权限：`activeTab / scripting / downloads / storage`，`host_permissions` 仅 `photo.colo14.top`。
-- 当前版本 **0.2.7**。
+- 当前版本 **0.2.8**。
+- 扩展图标：`icons/icon16|32|48|128.png`（紫色圆角底 + 白色场记板 + 金色星光），已接入 `manifest.json` 的 `icons` / `action.default_icon`，面板标题旁也显示同款图标。
 - 导出 JSON 结构：`tool / version / projectId / title / exportedAt / rows[]`；每行 `kind / id / name / field / prompt`，**不包含** `signature`（剧本正文）等无关内容。
 - 白色名单守卫：只允许「读项目状态」与「保存提示词」两类请求，生图/视频/重试接口一律拦截。
 - 导出与写回时自动把字面量 `\n` / `\t`（粘贴残留的占位符）还原为真实换行 / 空格。
@@ -89,11 +90,12 @@ manju-asset-toolkit/
 ├─ README.md
 ├─ CHANGELOG.md
 ├─ LICENSE
-├─ extension/                          Chrome 扩展（漫剧提示词批量工具 v0.2.7）
+├─ extension/                          Chrome 扩展（漫剧提示词批量工具 v0.2.8）
 │  ├─ manifest.json
 │  ├─ popup.html
 │  ├─ popup.js                         面板逻辑：导出/导入、日志历史
-│  └─ injected.js                      页面内脚本：取项目状态、保存提示词
+│  ├─ injected.js                      页面内脚本：取项目状态、保存提示词
+│  └─ icons/                           图标 icon16 / icon32 / icon48 / icon128.png
 └─ skill/
    └─ manju-asset-prompt-rewriter/
       ├─ SKILL.md                      Agent 读取的技能说明

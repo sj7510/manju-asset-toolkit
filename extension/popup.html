@@ -8,7 +8,8 @@
       width: 380px; margin: 0; padding: 12px;
       font: 13px/1.5 -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
     }
-    h1 { font-size: 14px; margin: 0 0 4px; }
+    h1 { font-size: 14px; margin: 0 0 4px; display: flex; align-items: center; gap: 7px; }
+    h1 .logo { width: 20px; height: 20px; border-radius: 5px; display: block; flex: 0 0 auto; }
     .head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 4px; }
     .head h1 { margin: 0; }
     button.icon {
@@ -48,7 +49,7 @@
 </head>
 <body>
   <div class="head">
-    <h1>漫剧提示词批量工具</h1>
+    <h1><img class="logo" src="icons/icon32.png" alt="" width="20" height="20">漫剧提示词批量工具</h1>
     <button id="diag" class="icon" type="button" title="复制排查日志" aria-label="复制排查日志">
       <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <rect x="3" y="2.5" width="10" height="11" rx="1.5"></rect>
