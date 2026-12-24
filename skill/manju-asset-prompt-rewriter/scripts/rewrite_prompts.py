@@ -83,6 +83,161 @@ ELECTRONIC_HINTS = (
 )
 
 
+# 电子类道具原文里若写了“屏幕亮着 / 显示微信界面 / 播放视频 / 投射 PPT”等亮屏内容，
+# 除了开头加黑屏规则，还要逐句删掉这些描写（黑屏后不可能有画面）。
+SCREEN_GLOW_PHRASE = re.compile(r"屏幕发光(材质|质感|效果)")
+# 亮屏 / 显示内容触发（按分句判断；命中后连同后续描述性分句一起删，遇到结构/材质分句停下）
+SCREEN_TRIGGERS = (
+    # 屏幕（显示器/监视器/屏）+ … + 点亮/亮着/显示/呈现/投射/播放/弹出…
+    re.compile(
+        r"(?:屏幕|显示屏|显示器|监视器|液晶屏|触控屏|手机屏|电脑屏|电视屏|平板屏|大屏|小屏|屏)幕?"
+        r"[^，,。；;！？!?\n]{0,12}?"
+        r"(?:点亮|亮起|亮着|发亮|发光|亮屏|处于亮屏|显示|呈现|投射|投影出|投影着|正在投影|播放|弹出|跳出|停留在|停在)"
+    ),
+    # 点亮/打开 + 屏幕
+    re.compile(r"(?:点亮|亮起|打开|开启)(?:了)?(?:手机|电脑|电视)?(?:屏幕|显示屏|显示器|屏)"),
+    # 手机/平板等 + 亮着/显示/播放
+    re.compile(
+        r"(?:手机|平板|电脑|电视|手表|手环|相机|摄像机)[^，,。；;！？!?\n]{0,8}?"
+        r"(?:点亮|亮着|显示|呈现|播放|投射|投影|亮屏|发光)"
+    ),
+    # 无“屏幕”字样，但明显是亮屏内容
+    re.compile(
+        r"亮屏|锁屏界面|来电显示|聊天界面|聊天记录界面|视频通话界面|弹窗界面|界面显示|"
+        r"显示着(?:微信|聊天|来电|消息|照片|视频|图片|新闻|内容|时间|数字|文字)"
+    ),
+    # 发光层 / 屏幕亮光 等
+    re.compile(r"发光层|发光屏幕|屏幕亮光|屏幕光线|屏幕发光(?!材质)"),
+    # 屏幕上（的）是/为/有 界面、画面、照片等
+    re.compile(
+        r"屏幕(?:上|中|里|内)?[^，,。；;！？!?\n]{0,6}(?:是|为|有)[^，,。；;！？!?\n]{0,8}?"
+        r"(?:界面|画面|壁纸|视频|照片|图片|聊天|消息|锁屏|二维码|内容)"
+    ),
+    re.compile(r"显示内容(?:为|是|[:：])"),
+)
+# 否定/关闭状态的分句不算亮屏（“不显示”“黑屏”“息屏”“禁止出现画面”等）
+SCREEN_NEG_RE = re.compile(
+    r"(?:不|未|无|没有|没|勿|非|禁止|严禁|不得|避免|不要|不能|不可|绝不)(?:再|会|能|可|要|得)?"
+    r"(?:显示|呈现|播放|投射|投影|点亮|亮起|发光|发亮|出现|露出|打开)"
+    r"|黑屏|息屏|关屏|熄屏|关闭状态|半合"
+)
+# 分句以否定/禁止开头：属于规则约束，保留（如“不出现第二件实体道具和清晰人物”）
+SCREEN_KEEP_NEG = re.compile(
+    r"^(?:但|但是|不过|而|同时|另外|此外|并且|并|且)?\s*"
+    r"(?:不|无|没有|未|禁止|严禁|不得|避免|不要|不能|不可|绝不|勿|非)"
+)
+# 屏幕内容延续分句的标志词（即使含“玻璃”等结构词，也属于屏幕里的画面）
+SCREEN_CONTENT_CONT = re.compile(
+    r"画面|内容|影像|视频|照片|图片|图像|界面|壁纸|图标|文字|字迹|字样|数字|"
+    r"标题|正文|排版|版式|投影|投射|发光|亮光|反光|噪点|轮廓|身影|人物|儿童|窗框|风景|景色|"
+    r"聊天|消息|来电|锁屏|新闻|配图|占位|清晰度|动画|特效|光影|暂停|进度|字幕"
+)
+# 道具本身结构/材质分句：删完亮屏描写就停下，避免误删正常外观描述
+SCREEN_STRUCT = re.compile(
+    r"机身|中框|边框|背板|背面|后盖|外壳|金属|塑料|橡胶|玻璃|镜片|镜头|按键|物理按键|接口|充电口|"
+    r"充电接口|扬声器|麦克风|摄像头|螺丝|接缝|铰链|握把|提手|肩带|挂绳|手绳|尺寸|比例|厚度|重量|"
+    r"配色|颜色|材质|质感|纹理|磨损|划痕|指纹|污渍|灰尘|掉漆|氧化|做旧|年代感|工艺|结构|造型|"
+    r"形状|外观|边缘|圆角|弧度|涂层|镀膜|背光|支架|底座|线缆|数据线|插头|插孔|卡槽|识别"
+)
+
+
+def _screen_clause_is_trigger(clause: str) -> bool:
+    c = clause.strip()
+    if not c or SCREEN_NEG_RE.search(c):
+        return False
+    return any(p.search(c) for p in SCREEN_TRIGGERS)
+
+
+def _strip_screen_sentence(body: str):
+    """处理一个句子（不含句末标点）里的亮屏/显示内容描写。
+    返回 (新句子或 None 表示整句删除, 删掉的片段列表, 是否有改动)。"""
+    clauses = re.findall(r"[^，,]+[，,]?", body)
+    if not clauses:
+        return body, [], False
+    t = next((i for i, c in enumerate(clauses) if _screen_clause_is_trigger(c)), None)
+    if t is None:
+        return body, [], False
+    end = t + 1
+    while end < len(clauses):
+        c = clauses[end].strip().strip("，,")
+        if not c:
+            end += 1
+            continue
+        # 否定/禁止规则保留，并停止继续删除
+        if SCREEN_KEEP_NEG.match(c):
+            break
+        # 明显的屏幕画面延续描写（优先于结构词，避免“隔着玻璃有反光与噪点”被保留）
+        if SCREEN_CONTENT_CONT.search(c):
+            end += 1
+            continue
+        # 转入机身/材质等正常外观描写：停下
+        if SCREEN_STRUCT.search(c):
+            break
+        # 其余仍是承接亮屏的描述：继续删
+        end += 1
+    removed = "".join(clauses[t:end]).strip()
+    snip = re.sub(r"\s+", "", removed).strip("，,。；;：:、")[:40]
+    if len(re.sub(r"\s+", "", removed).strip("，,。；;：:、")) > 40:
+        snip += "…"
+    kept = clauses[:t] + clauses[end:]
+    new_body = "".join(kept)
+    new_body = re.sub(r"^[，,\s]+", "", new_body)
+    if not kept[:t]:
+        new_body = re.sub(r"^(?:但|但是|不过|而|并且|并|且|同时|另外|此外)\s*", "", new_body)
+    new_body = re.sub(r"[，,]{2,}", "，", new_body)
+    new_body = re.sub(r"[，,：:、]\s*$", "", new_body).strip()
+    if not new_body:
+        return None, [f"「{snip}」"] if snip else [], True
+    return new_body, [f"「{snip}」"] if snip else [], True
+
+
+def strip_screen_content(text: str):
+    """逐句删除电子类道具原文里的亮屏/显示内容描写，并把“屏幕发光材质”改成“屏幕材质”。
+    返回 (新文本, 删除/改动项列表, 残留疑似描写列表)。"""
+    p = text or ""
+    items = []
+
+    def _glow(m):
+        kind = m.group(1)
+        rep = {"材质": "屏幕材质", "质感": "屏幕质感", "效果": "屏幕效果"}[kind]
+        items.append(f"「{m.group(0)}」→「{rep}」")
+        return rep
+
+    p = SCREEN_GLOW_PHRASE.sub(_glow, p)
+
+    out_lines = []
+    for line in p.split("\n"):
+        segs = re.findall(r"[^。！？!?；;]+[。！？!?；;]?", line)
+        if not segs:
+            out_lines.append(line)
+            continue
+        parts = []
+        for seg in segs:
+            m = re.match(r"^(.*?)([。！？!?；;]?)$", seg, re.S)
+            body, term = m.group(1), m.group(2)
+            new_body, snips, changed = _strip_screen_sentence(body)
+            items.extend(snips)
+            if new_body is None:
+                continue
+            parts.append((new_body + term) if changed else seg)
+        out_lines.append("".join(parts))
+    out = "\n".join(out_lines)
+    out = re.sub(r"[，,]\s*([。；;！？!?])", r"\1", out)
+    out = re.sub(r"^[\n]+", "", out)
+
+    # 残留检测：处理完仍能命中的疑似亮屏描写，提示人工确认
+    residues = []
+    for line in out.split("\n"):
+        for seg in re.findall(r"[^。！？!?；;]+[。！？!?；;]?", line):
+            body = seg.rstrip("。！？!?；;")
+            for cl in re.findall(r"[^，,]+", body):
+                if _screen_clause_is_trigger(cl):
+                    s = re.sub(r"\s+", "", cl)[:32]
+                    if s not in residues:
+                        residues.append(s)
+    return out, items, residues
+
+
 def guess_prop_type(name: str, prompt: str = ""):
     """给 --list-props 的疑似标签（只看道具名，仅提示；是否免三视图 / 加电子规则由 AI 逐条判断）。
     只有纸张/平面类才可能不做三视图，其余道具（含球体、圆柱、电子类等）一律照做三视图。"""
@@ -380,7 +535,8 @@ def modify_prop(prompt: str, paper_reason: str = "", elec_reason: str = ""):
     不做三视图、不加三视图排版段；把「文字模糊」规则放到整段最前面。
     若原文之前加过三视图排版段，则把那一段移除。
     elec_reason 非空（或原文已带 ELECTRONIC_RULE）= 电子/屏幕类道具：仍做三视图，
-    并在三视图排版段后面加一条电子规则（屏幕黑屏、不出现商业 logo）。其余道具照旧做三视图。"""
+    在三视图排版段后面加一条电子规则（屏幕黑屏、不出现商业 logo），并逐句删除原文里
+    的亮屏/显示内容描写（屏幕亮着、显示界面/画面/视频等）。其余道具照旧做三视图。"""
     p = prompt or ""
     has_blur = PAPER_BLUR_RULE in p
 
@@ -411,38 +567,67 @@ def modify_prop(prompt: str, paper_reason: str = "", elec_reason: str = ""):
 
     has_elec = ELECTRONIC_RULE in p
     need_elec = bool(elec_reason) or has_elec
-    add_elec = need_elec and not has_elec
+    if not need_elec:
+        if PROP_RULE in p:
+            return p, "already-applied", []
+        body = p.lstrip("\n")
+        removed = []
+        for phrase in PROP_CONFLICTS:
+            if phrase in body:
+                body = re.sub(r"[、，,]?\s*" + re.escape(phrase), "", body)
+                removed.append(phrase)
+        body = clean_punct(body)
+        new = PROP_RULE + "\n" + body
+        warns = ["已清理冲突禁止项：" + "、".join(removed)] if removed else []
+        return new, "prepend-layout-paragraph", warns
+
+    # 电子/屏幕类：先拆出规则前缀，逐句删掉原文里的亮屏/显示内容描写，再按需重新拼回
+    has_layout = PROP_RULE in p
+    core = p
+    if has_elec:
+        core = core.replace(ELECTRONIC_RULE + "\n", "", 1)
+        core = core.replace(ELECTRONIC_RULE, "", 1)
+    if has_layout:
+        core = core.replace(PROP_RULE + "\n", "", 1)
+        core = core.replace(PROP_RULE, "", 1)
+    core = core.lstrip("\n")
+
+    core, screen_items, residues = strip_screen_content(core)
+
     elec_warn = []
     if elec_reason:
         elec_warn.append(f"电子/屏幕类道具（{elec_reason}）：屏幕黑屏、不出现任何商业品牌 logo")
-    if add_elec:
+    if not has_elec:
         elec_warn.append("已加电子屏幕规则（黑屏、无品牌 logo）")
-    elif has_elec and elec_reason:
+    elif elec_reason:
         elec_warn.append("原提示词已含电子屏幕规则，未重复添加")
-
-    if PROP_RULE in p:
-        if add_elec:
-            new = p.replace(PROP_RULE, PROP_RULE + "\n" + ELECTRONIC_RULE, 1)
-            return new, "add-electronic-rule", elec_warn
-        return p, "already-applied", []
-    body = p.lstrip("\n")
+    if screen_items:
+        elec_warn.append(f"已删除原亮屏/显示描写 {len(screen_items)} 处：" + "、".join(screen_items))
+    for r in residues:
+        elec_warn.append(f"仍含疑似屏幕显示描写「{r}」，建议人工确认")
 
     # 顺手清理与“三视图排版”直接冲突的禁止项
     removed = []
     for phrase in PROP_CONFLICTS:
-        if phrase in body:
-            body = re.sub(r"[、，,]?\s*" + re.escape(phrase), "", body)
+        if phrase in core:
+            core = re.sub(r"[、，,]?\s*" + re.escape(phrase), "", core)
             removed.append(phrase)
-    body = clean_punct(body)
+    if removed:
+        core = clean_punct(core)
+        elec_warn.append("已清理冲突禁止项：" + "、".join(removed))
 
-    if add_elec:
-        new = PROP_RULE + "\n" + ELECTRONIC_RULE + "\n" + body
-        action = "prepend-layout-electronic"
+    if has_elec and has_layout:
+        if screen_items or removed:
+            action = "clean-electronic-screen"
+        else:
+            return p, "already-applied", (elec_warn if residues else [])
+    elif not has_elec:
+        action = "add-electronic-rule" if has_layout else "prepend-layout-electronic"
     else:
-        new = PROP_RULE + "\n" + body
-        action = "prepend-layout-paragraph"
-    warns = (["已清理冲突禁止项：" + "、".join(removed)] if removed else []) + (elec_warn if add_elec else [])
-    return new, action, warns
+        action = "prepend-layout-electronic"
+
+    new = PROP_RULE + "\n" + ELECTRONIC_RULE + "\n" + core.lstrip("\n")
+    return new, action, elec_warn
 
 
 def modify_scene(prompt: str):
@@ -508,6 +693,7 @@ ACTION_LABELS = {
     "prepend-layout-paragraph": "开头加三视图排版段",
     "prepend-layout-electronic": "开头加三视图 + 电子屏幕规则",
     "add-electronic-rule": "已有三视图段，补加电子屏幕规则",
+    "clean-electronic-screen": "已有电子规则，删除原亮屏描写",
     "replace-standing-line": "替换旧站位句",
     "prepend-scene-rule": "开头加机位段",
     "paper-blur": "纸张类：加文字模糊段（不做三视图）",
@@ -524,8 +710,9 @@ ACTION_DESC = {
     "skipped-placeholder": "提示词过短或不像人物设定（疑似占位），保持原样",
     "already-applied": "已经是新版提示词，无需改动",
     "prepend-layout-paragraph": "在整段最前面加上「三视图排版」段，并清理了冲突的禁止项",
-    "prepend-layout-electronic": "在整段最前面加上「三视图排版」段，紧接一条「电子屏幕与标识」规则（屏幕黑屏、不出现商业品牌 logo），并清理冲突的禁止项",
-    "add-electronic-rule": "原提示词已有三视图排版段，在它后面补上「电子屏幕与标识」规则（屏幕黑屏、不出现商业品牌 logo）",
+    "prepend-layout-electronic": "在整段最前面加上「三视图排版」段，紧接一条「电子屏幕与标识」规则（屏幕黑屏、不出现商业品牌 logo），逐句删除原文里的亮屏/显示内容描写，并清理冲突的禁止项",
+    "add-electronic-rule": "原提示词已有三视图排版段，在它后面补上「电子屏幕与标识」规则（屏幕黑屏、不出现商业品牌 logo），并逐句删除原文里的亮屏/显示内容描写",
+    "clean-electronic-screen": "原提示词已有电子屏幕规则，逐句删除原文里残留的亮屏/显示内容描写（屏幕亮着、显示界面/画面、播放视频等），避免与黑屏规则冲突",
     "replace-standing-line": "把开头的旧站位短句替换成规则里的长机位段",
     "prepend-scene-rule": "在整段最前面加上机位段「观察者位于场景正前方入口开阔处…」",
     "paper-blur": "纸张/平面类道具不做三视图；在整段最前面加「文字处理」规则：纸面文字全部模糊虚化，只保留隐约字体轮廓，不出现可辨认的具体内容",
@@ -811,16 +998,20 @@ def build_markdown_report(ctx: dict) -> str:
     else:
         A("手机、电脑、电视、相机、U 盘等电子类道具**仍做三视图**，另加一条「电子屏幕与标识」规则："
           "所有屏幕一律黑屏关闭，不显示任何画面、文字、图标、数字或界面；机身、屏幕、配件及包装上不出现任何商业品牌、logo、商标或可辨认标识。")
+        A("同时**逐句分析原提示词**，把原文里“屏幕亮着 / 显示聊天界面 / 播放视频 / 投影新闻稿”等亮屏显示内容描写一并删除（删除条数见下表；具体删改见逐条对比）。")
         A("")
         A("| # | 名称 | ID | 判断理由 | 处理结果 |")
         A("| ---: | --- | --- | --- | --- |")
         done_map = {
             "prepend-layout-electronic": "已加三视图 + 电子屏幕规则",
             "add-electronic-rule": "原有三视图段，已补加电子屏幕规则",
+            "clean-electronic-screen": "已有规则，已删除原亮屏/显示描写",
             "already-applied": "已是电子处理模式，未改动",
         }
         for n, r in enumerate(elec_items, 1):
             done = done_map.get(r["action"], label_of(r))
+            if r.get("screen_removed"):
+                done += f"；删亮屏描写 {r['screen_removed']} 处"
             A(f"| {n} | {r['name']} | `{r['id']}` | {r.get('elec_reason', '') or '—'} | {done} |")
     A("")
 
@@ -1114,15 +1305,19 @@ def build_html_report(ctx: dict) -> str:
         A(f'<p class="empty">{tip}</p>')
     else:
         A('<p style="color:var(--muted);font-size:13px;margin:0 0 8px">手机、电脑、电视、相机、U 盘等电子类道具<b>仍做三视图</b>，另加一条「电子屏幕与标识」规则：'
-          '所有屏幕一律黑屏关闭，不显示任何画面、文字、图标、数字或界面；机身、屏幕、配件及包装上不出现任何商业品牌、logo、商标或可辨认标识。</p>')
+          '所有屏幕一律黑屏关闭，不显示任何画面、文字、图标、数字或界面；机身、屏幕、配件及包装上不出现任何商业品牌、logo、商标或可辨认标识。'
+          '同时<b>逐句分析原提示词</b>，把原文里“屏幕亮着 / 显示聊天界面 / 播放视频 / 投影新闻稿”等亮屏显示内容描写一并删除。</p>')
         A('<table><thead><tr><th class="n">#</th><th>名称</th><th>ID</th><th>判断理由</th><th>处理结果</th></tr></thead><tbody>')
         done_map = {
             "prepend-layout-electronic": "已加三视图 + 电子屏幕规则",
             "add-electronic-rule": "原有三视图段，已补加电子屏幕规则",
+            "clean-electronic-screen": "已有规则，已删除原亮屏/显示描写",
             "already-applied": "已是电子处理模式，未改动",
         }
         for n, r in enumerate(elec_items, 1):
             done = done_map.get(r["action"], label_of(r))
+            if r.get("screen_removed"):
+                done += f"；删亮屏描写 {r['screen_removed']} 处"
             A(f'<tr><td class="n">{n}</td><td>{esc(r["name"])}</td><td><code>{esc(r["id"])}</code></td>'
               f'<td>{esc(r.get("elec_reason", "") or "—")}</td><td>{esc(done)}</td></tr>')
         A('</tbody></table>')
@@ -1177,10 +1372,10 @@ def print_prop_list(rows):
     props = [r for r in rows if isinstance(r, dict) and r.get("kind") == "props"]
     print(f"道具共 {len(props)} 条。标签只是关键词提示，最终由 AI 结合名称与提示词描述判断：")
     print("- 纸张/平面类（只有正反两面）：用 --skip-three-view 传入 → 不做三视图、改加文字模糊规则")
-    print("- 电子/屏幕类（手机、电脑、电视、相机等）：用 --electronics 传入 → 仍做三视图，另加「屏幕黑屏 + 不出现任何商业 logo」规则")
+    print("- 电子/屏幕类（手机、电脑、电视、相机等）：用 --electronics 传入 → 仍做三视图，另加「屏幕黑屏 + 不出现任何商业 logo」规则，并逐句删除原文里的亮屏/显示内容描写")
     print("- 其余道具一律照做三视图")
     print("ID\t名称\t疑似类型\t当前状态")
-    cand_paper = cand_elec = 0
+    cand_paper = cand_elec = cand_screen = 0
     for r in props:
         name = str(r.get("name") or "")
         body = str(r.get("prompt") or "")
@@ -1197,8 +1392,14 @@ def print_prop_list(rows):
                 states.append("已有三视图排版")
             if ELECTRONIC_RULE in body:
                 states.append("已有电子屏幕规则")
+        if PAPER_BLUR_RULE not in body:
+            core = body.replace(ELECTRONIC_RULE, "").replace(PROP_RULE, "")
+            _, screen_items, _ = strip_screen_content(core)
+            if screen_items:
+                cand_screen += 1
+                states.append(f"含亮屏/显示描写 {len(screen_items)} 处（待删）")
         print(f"{r.get('id', '')}\t{name}\t{'/'.join(tags) or '—'}\t{'/'.join(states) or '—'}")
-    print(f"疑似纸张候选 {cand_paper} 条、疑似电子候选 {cand_elec} 条；其余 {len(props) - cand_paper - cand_elec} 条为普通立体道具，仍做三视图。")
+    print(f"疑似纸张候选 {cand_paper} 条、疑似电子候选 {cand_elec} 条、原文含亮屏/显示描写 {cand_screen} 条；其余 {len(props) - cand_paper - cand_elec} 条为普通立体道具，仍做三视图。")
     print("纸张类：--skip-three-view \"id1=原因,id2=原因\"；电子类：--electronics \"id1=原因,id2=原因\"（也可用道具名称；原因不要带逗号）。")
     return 0
 
@@ -1318,6 +1519,9 @@ def main(argv=None):
         if kind == "props" and (rid in elec_map or ELECTRONIC_RULE in new):
             rec["elec"] = True
             rec["elec_reason"] = elec_map.get(rid, "")
+            m_sr = re.search(r"已删除原亮屏/显示描写 (\d+) 处", " ".join(str(w) for w in rec["warns"]))
+            if m_sr:
+                rec["screen_removed"] = int(m_sr.group(1))
         if rec["changed"]:
             if row_normed:
                 rec["warns"].insert(0, "已把字面 \\n / \\t 还原成真实换行/空格")
@@ -1373,7 +1577,8 @@ def main(argv=None):
     print("总数：{} 条（{}）".format(total, " / ".join(f"{k} {v}" for k, v in kind_count.items())))
     paper_items = [r for r in records if r.get("paper")]
     elec_items = [r for r in records if r.get("elec")]
-    print(f"已修改 {changed} 条，未改动 {len(records) - changed} 条（其中纸张类免三视图 {len(paper_items)} 条、电子类黑屏 {len(elec_items)} 条），需人工确认 {len(att)} 条")
+    screen_removed_total = sum(int(r.get("screen_removed", 0)) for r in records)
+    print(f"已修改 {changed} 条，未改动 {len(records) - changed} 条（其中纸张类免三视图 {len(paper_items)} 条、电子类黑屏 {len(elec_items)} 条，删除亮屏/显示描写 {screen_removed_total} 处），需人工确认 {len(att)} 条")
     if paper_items:
         shown = "、".join(
             f"{r['name']}（{r['id']}{'，' + r['skip_reason'] if r.get('skip_reason') else ''}）"
@@ -1387,7 +1592,7 @@ def main(argv=None):
             for r in elec_items[:10]
         )
         more = f" … 等共 {len(elec_items)} 条，见报告清单" if len(elec_items) > 10 else ""
-        print("电子类道具（黑屏 + 无品牌 logo）：" + shown + more)
+        print("电子类道具（黑屏 + 无品牌 logo + 删除亮屏描写）：" + shown + more)
     if norm_rows:
         print(f"规范化：{norm_rows} 条提示词里的字面转义符（\\n / \\t 共 {norm_hits} 处）已还原为真实换行/空格")
 
