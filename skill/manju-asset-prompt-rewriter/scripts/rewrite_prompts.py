@@ -2,14 +2,19 @@
 """按《漫剧工坊处理资产提示词》规则，批量改写插件导出的资产提示词 JSON。
 
 只修改 rows[].prompt，其它字段、顺序原样保留。
+同时输出一份修改报告（Markdown + HTML），逐条给出前后对比。
+
 用法：
     python rewrite_prompts.py <输入.json> [-o 输出.json]
 """
 import argparse
+import difflib
+import html as html_mod
 import json
 import re
 import sys
-from collections import Counter, defaultdict
+from collections import Counter
+from datetime import datetime
 from pathlib import Path
 
 # ---------------------------------------------------------------------------
@@ -234,10 +239,592 @@ def default_output(input_path: Path, data: dict) -> Path:
     return input_path.with_name(name)
 
 
+def default_report_paths(out_path: Path):
+    """报告与输出 JSON 同目录、同前缀：<剧名>-资产提示词-共N个-修改报告.md / .html"""
+    stem = out_path.stem
+    if stem.endswith("-已修改"):
+        stem = stem[: -len("-已修改")]
+    base = out_path.with_name(stem + "-修改报告")
+    return base.with_suffix(".md"), base.with_suffix(".html")
+
+
+# ---------------------------------------------------------------------------
+# 报告：动作标签与说明
+# ---------------------------------------------------------------------------
+
+KIND_ORDER = ("characters", "scenes", "props")
+KIND_LABELS = {"characters": "人物", "scenes": "场景", "props": "道具"}
+
+ACTION_LABELS = {
+    "insert-before-forbidden": "插到【禁止项】上方",
+    "replace-composition-section": "替换【构图】整段",
+    "replace-embedded-composition": "改写内嵌构图句",
+    "already-applied-cleanup": "已是新版 + 清理残留旧句",
+    "append-composition-fallback": "未找到旧构图，直接追加（需人工确认）",
+    "skipped-placeholder": "跳过（占位/无法识别）",
+    "already-applied": "已是新版，跳过",
+    "prepend-layout-paragraph": "开头加三视图排版段",
+    "replace-standing-line": "替换旧站位句",
+    "prepend-scene-rule": "开头加机位段",
+}
+
+ACTION_DESC = {
+    "insert-before-forbidden": "把人物三视图四行提示词整段插入【禁止项】之前",
+    "replace-composition-section": "把原【构图】整段替换为新的四行人物三视图提示词",
+    "replace-embedded-composition": "删除段落里内嵌的旧构图句，并在原段落末尾补上【构图】新块",
+    "already-applied-cleanup": "已是新版人物提示词，仅清理了残留的旧构图句 / 旧姿态",
+    "append-composition-fallback": "没有找到旧构图段，直接把【构图】新块追加到末尾，请人工检查",
+    "skipped-placeholder": "提示词过短或不像人物设定（疑似占位），保持原样",
+    "already-applied": "已经是新版提示词，无需改动",
+    "prepend-layout-paragraph": "在整段最前面加上「三视图排版」段，并清理了冲突的禁止项",
+    "replace-standing-line": "把开头的旧站位短句替换成规则里的长机位段",
+    "prepend-scene-rule": "在整段最前面加上机位段「观察者位于场景正前方入口开阔处…」",
+}
+
+ATTENTION_MARKS = ("仍含", "未找到", "跳过", "占位", "建议人工")
+
+
+def attention_reasons(rec: dict):
+    """该条是否需要人工确认/留意（而非纯信息提示）。"""
+    warns = rec.get("warns") or []
+    if rec.get("action") in ("append-composition-fallback", "skipped-placeholder"):
+        return list(warns)
+    return [w for w in warns if w.startswith(ATTENTION_MARKS)]
+
+
+def info_reasons(rec: dict):
+    warns = rec.get("warns") or []
+    if rec.get("action") in ("append-composition-fallback", "skipped-placeholder"):
+        return []
+    return [w for w in warns if not w.startswith(ATTENTION_MARKS)]
+
+
+def label_of(rec: dict) -> str:
+    return ACTION_LABELS.get(rec.get("action", ""), rec.get("action", ""))
+
+
+# ---------------------------------------------------------------------------
+# 对比：行级 diff + 行内字符级高亮
+# ---------------------------------------------------------------------------
+
+TOKEN_RE = re.compile(r"[A-Za-z0-9]+|\s+|.")
+MAX_INLINE_LEN = 4000
+
+
+def build_diff(before: str, after: str, context: int = 2):
+    """返回 [('eq'|'del'|'ins'|'mod'|'gap', old_or_count, new_or_None), ...]"""
+    a = before.split("\n")
+    b = after.split("\n")
+    sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
+    raw = []
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            raw.extend(("eq", a[i1 + k], b[j1 + k]) for k in range(i2 - i1))
+        elif tag == "delete":
+            raw.extend(("del", a[k], None) for k in range(i1, i2))
+        elif tag == "insert":
+            raw.extend(("ins", None, b[k]) for k in range(j1, j2))
+        else:
+            old, new = a[i1:i2], b[j1:j2]
+            m = min(len(old), len(new))
+            raw.extend(("mod", old[k], new[k]) for k in range(m))
+            raw.extend(("del", old[k], None) for k in range(m, len(old)))
+            raw.extend(("ins", None, new[k]) for k in range(m, len(new)))
+
+    keep = [False] * len(raw)
+    for idx, row in enumerate(raw):
+        if row[0] != "eq":
+            for k in range(max(0, idx - context), min(len(raw), idx + context + 1)):
+                keep[k] = True
+
+    out = []
+    gap = 0
+    for idx, row in enumerate(raw):
+        if keep[idx]:
+            if gap:
+                out.append(("gap", gap, None))
+                gap = 0
+            out.append(row)
+        else:
+            gap += 1
+    if gap:
+        out.append(("gap", gap, None))
+    return out
+
+
+def diff_stats(rows):
+    n_mod = sum(1 for r in rows if r[0] == "mod")
+    n_del = sum(1 for r in rows if r[0] == "del")
+    n_ins = sum(1 for r in rows if r[0] == "ins")
+    return n_mod, n_del, n_ins
+
+
+def diff_stat_text(rows) -> str:
+    n_mod, n_del, n_ins = diff_stats(rows)
+    parts = []
+    if n_mod:
+        parts.append(f"原地改写 {n_mod} 行")
+    if n_del:
+        parts.append(f"删除 {n_del} 行")
+    if n_ins:
+        parts.append(f"新增 {n_ins} 行")
+    return "、".join(parts) if parts else "无行级变化"
+
+
+def _inline_opcodes(a: str, b: str):
+    ta, tb = TOKEN_RE.findall(a), TOKEN_RE.findall(b)
+    sm = difflib.SequenceMatcher(None, ta, tb, autojunk=False)
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        yield tag, "".join(ta[i1:i2]), "".join(tb[j1:j2])
+
+
+def inline_pair_html(a: str, b: str):
+    """返回 (旧行HTML, 新行HTML)，差异片段用 <del>/<ins> 包住。"""
+    if len(a) > MAX_INLINE_LEN or len(b) > MAX_INLINE_LEN:
+        return f"<del>{esc(a)}</del>", f"<ins>{esc(b)}</ins>"
+    old_parts, new_parts = [], []
+    for tag, oa, nb in _inline_opcodes(a, b):
+        if tag == "equal":
+            old_parts.append(esc(oa))
+            new_parts.append(esc(nb))
+        elif tag == "delete":
+            old_parts.append(f"<del>{esc(oa)}</del>")
+        elif tag == "insert":
+            new_parts.append(f"<ins>{esc(nb)}</ins>")
+        else:
+            if oa:
+                old_parts.append(f"<del>{esc(oa)}</del>")
+            if nb:
+                new_parts.append(f"<ins>{esc(nb)}</ins>")
+    return "".join(old_parts), "".join(new_parts)
+
+
+def diff_md(rows) -> str:
+    lines = []
+    for kind, x, y in rows:
+        if kind == "eq":
+            lines.append(" " + x)
+        elif kind == "del":
+            lines.append("-" + x)
+        elif kind == "ins":
+            lines.append("+" + y)
+        elif kind == "mod":
+            lines.append("-" + x)
+            lines.append("+" + y)
+        else:
+            lines.append(f"  ⋯ 中间 {x} 行未变")
+    body = "\n".join(lines).replace("```", "ʼʼʼ")
+    return "```diff\n" + body + "\n```"
+
+
+def diff_html(rows) -> str:
+    out = []
+    for kind, x, y in rows:
+        if kind == "eq":
+            out.append(f'<div class="ln eq"><span class="mk"> </span><span class="tx">{esc(x) or "&nbsp;"}</span></div>')
+        elif kind == "del":
+            out.append(f'<div class="ln del"><span class="mk">-</span><span class="tx">{esc(x) or "&nbsp;"}</span></div>')
+        elif kind == "ins":
+            out.append(f'<div class="ln ins"><span class="mk">+</span><span class="tx">{esc(y) or "&nbsp;"}</span></div>')
+        elif kind == "mod":
+            old_html, new_html = inline_pair_html(x, y)
+            out.append(f'<div class="ln del mod"><span class="mk">-</span><span class="tx">{old_html or "&nbsp;"}</span></div>')
+            out.append(f'<div class="ln ins mod"><span class="mk">+</span><span class="tx">{new_html or "&nbsp;"}</span></div>')
+        else:
+            out.append(f'<div class="ln gap"><span>⋯ 中间 {x} 行未变</span></div>')
+    return '<div class="diff">' + "\n".join(out) + "</div>"
+
+
+def esc(s: str) -> str:
+    return html_mod.escape(str(s), quote=True)
+
+
+# ---------------------------------------------------------------------------
+# 统计
+# ---------------------------------------------------------------------------
+
+def summarize(records, kind_count):
+    per = {}
+    for kind in KIND_ORDER:
+        recs = [r for r in records if r["kind"] == kind]
+        if not kind_count.get(kind):
+            continue
+        per[kind] = {
+            "total": kind_count[kind],
+            "processed": len(recs),
+            "changed": sum(1 for r in recs if r["changed"]),
+            "unchanged": sum(1 for r in recs if not r["changed"]),
+            "attention": [r for r in recs if attention_reasons(r)],
+            "actions": Counter(r["action"] for r in recs),
+        }
+    return per
+
+
+# ---------------------------------------------------------------------------
+# Markdown 报告
+# ---------------------------------------------------------------------------
+
+def build_markdown_report(ctx: dict) -> str:
+    records = ctx["records"]
+    per = ctx["per"]
+    title = ctx["title"]
+    total = ctx["total"]
+    changed = sum(1 for r in records if r["changed"])
+    unchanged = len(records) - changed
+    att = [r for r in records if attention_reasons(r)]
+    norm = ctx["norm"]
+
+    s = []
+    A = s.append
+    A(f"# 资产提示词修改报告{(' — ' + title) if title else ''}")
+    A("")
+    A(f"- 输入：`{ctx['in_name']}`")
+    A(f"- 输出：`{ctx['out_name']}`")
+    A(f"- 生成时间：{ctx['generated_at']}")
+    A(f"- 规则：manju-asset-prompt-rewriter（《漫剧工坊处理资产提示词》）")
+    A("")
+    A("## 一、总览")
+    A("")
+    A("| 指标 | 数量 |")
+    A("| --- | ---: |")
+    A(f"| 提示词总数 | {total} |")
+    A(f"| 已修改 | {changed} |")
+    A(f"| 未改动 | {unchanged} |")
+    A(f"| 需人工确认 | {len(att)} |")
+    if norm["rows"]:
+        A(f"| 规范化（字面 \\\\n / \\\\t 还原） | {norm['rows']} 条，共 {norm['hits']} 处 |")
+    A("")
+    A("### 分类统计")
+    A("")
+    A("| 类别 | 总数 | 已修改 | 未改动 | 需人工确认 | 处理方式 |")
+    A("| --- | ---: | ---: | ---: | ---: | --- |")
+    for kind in KIND_ORDER:
+        st = per.get(kind)
+        if not st:
+            continue
+        acts = "；".join(f"{ACTION_LABELS.get(k, k)} × {v}" for k, v in st["actions"].most_common())
+        A(
+            f"| {KIND_LABELS[kind]} `{kind}` | {st['total']} | {st['changed']} | {st['unchanged']} "
+            f"| {len(st['attention'])} | {acts or '无变更'} |"
+        )
+    A("")
+
+    # 二、需人工确认
+    A(f"## 二、需要人工确认（{len(att)} 条）")
+    A("")
+    if not att:
+        A("无。")
+    else:
+        for r in att:
+            name = r["name"] or "（未命名）"
+            A(f"- **{KIND_LABELS.get(r['kind'], r['kind'])} · {name}**（`{r['id']}`）— {label_of(r)}")
+            for w in attention_reasons(r):
+                A(f"  - {w}")
+    A("")
+
+    # 三、逐条对比
+    A("## 三、逐条改动对比")
+    A("")
+    A("> 对比块里 `-` 开头是**修改前**，`+` 开头是**修改后**；不带符号的行是未变化的上下文，`⋯ 中间 N 行未变` 表示省略的相同内容。"
+      "原提示词里若含字面 `\\n`，对比时按真实换行展开对齐。")
+    A("")
+    for kind in KIND_ORDER:
+        st = per.get(kind)
+        if not st:
+            continue
+        items = [r for r in records if r["kind"] == kind and r["changed"]]
+        A(f"### {KIND_LABELS[kind]}（共 {st['total']} 条，修改 {len(items)} 条）")
+        A("")
+        if not items:
+            A("无需改动。")
+            A("")
+            continue
+        for n, r in enumerate(items, 1):
+            name = r["name"] or "（未命名）"
+            A(f"#### {n:02d} · {name} `{r['id']}`")
+            A("")
+            A(f"- 处理方式：**{label_of(r)}** — {ACTION_DESC.get(r['action'], '')}")
+            A(f"- 改动量：{diff_stat_text(r['diff'])}")
+            for w in info_reasons(r):
+                A(f"- 提示：{w}")
+            for w in attention_reasons(r):
+                A(f"- ⚠️ 需确认：{w}")
+            A("")
+            A(diff_md(r["diff"]))
+            A("")
+
+    # 四、未改动
+    fixed = [r for r in records if not r["changed"]]
+    A(f"## 四、未改动条目（{len(fixed)} 条）")
+    A("")
+    if not fixed:
+        A("无。")
+    else:
+        A("| # | 类别 | 名称 | ID | 原因 |")
+        A("| ---: | --- | --- | --- | --- |")
+        for n, r in enumerate(fixed, 1):
+            reason = label_of(r)
+            if r["warns"]:
+                reason += "：" + "；".join(r["warns"])
+            A(f"| {n} | {KIND_LABELS.get(r['kind'], r['kind'])} | {r['name']} | `{r['id']}` | {reason} |")
+    A("")
+    A("---")
+    A("")
+    A("> 说明：`-` 行是修改前、`+` 行是修改后；未列出的行与原文一致。JSON 本身只改动了 `rows[].prompt`，其余字段与行顺序均未变化。")
+    A("")
+    return "\n".join(s)
+
+
+# ---------------------------------------------------------------------------
+# HTML 报告
+# ---------------------------------------------------------------------------
+
+REPORT_CSS = """
+:root{--bg:#f4f5fa;--card:#fff;--ink:#1c1f2b;--muted:#6b7280;--line:#e5e7ef;--accent:#4f46e5;
+--accent-soft:#eef0ff;--del-bg:#fdecec;--del-mark:#c0392b;--del-hl:#f8c4c4;--ins-bg:#eafaf0;--ins-mark:#187a46;--ins-hl:#b7ebc9;
+--warn-bg:#fff8e6;--warn-line:#f1d590;--warn-ink:#8a5a00;}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;}
+a{color:var(--accent);text-decoration:none}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 60px}
+header.top{background:linear-gradient(135deg,#312e81,#4f46e5);color:#fff;border-radius:16px;padding:24px 28px;margin-bottom:18px}
+header.top h1{margin:0 0 10px;font-size:24px;letter-spacing:.3px}
+.meta{display:flex;flex-wrap:wrap;gap:8px 20px;font-size:13px;opacity:.92}
+.meta code{background:rgba(255,255,255,.16);padding:1px 6px;border-radius:5px;color:#fff}
+nav.tabs{position:sticky;top:0;z-index:5;display:flex;flex-wrap:wrap;gap:6px;background:rgba(244,245,250,.92);backdrop-filter:blur(6px);padding:10px 0;margin-bottom:6px}
+nav.tabs a{background:var(--card);border:1px solid var(--line);border-radius:999px;padding:4px 12px;color:var(--ink);font-size:13px}
+nav.tabs a:hover{border-color:var(--accent);color:var(--accent)}
+.cards{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:10px 0 16px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px 16px}
+.card .num{font-size:26px;font-weight:700;line-height:1.2}
+.card .lbl{color:var(--muted);font-size:12px}
+.card.warn{border-color:var(--warn-line);background:var(--warn-bg)}
+.card.warn .num{color:var(--warn-ink)}
+section{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:20px 22px;margin-bottom:18px}
+h2{font-size:18px;margin:0 0 12px;display:flex;align-items:center;gap:8px}
+h2 .count{font-size:12px;font-weight:600;color:var(--accent);background:var(--accent-soft);border-radius:999px;padding:2px 9px}
+h3{font-size:15px;margin:22px 0 8px;color:#374151}
+table{width:100%;border-collapse:collapse;font-size:13px;margin:6px 0 4px}
+th,td{padding:7px 10px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
+th{color:var(--muted);font-weight:600;background:#fafbfe}
+td.n{text-align:right;font-variant-numeric:tabular-nums}
+code{font-family:"SFMono-Regular",Consolas,"Liberation Mono",Menlo,monospace;font-size:12px;background:#f1f2f7;padding:1px 5px;border-radius:4px}
+.att-list{list-style:none;margin:0;padding:0;display:grid;gap:8px}
+.att-list li{border:1px solid var(--warn-line);background:var(--warn-bg);border-radius:10px;padding:9px 12px}
+.att-list .who{font-weight:600}
+.att-list .why{color:var(--warn-ink);font-size:13px;margin-top:2px}
+.empty{color:var(--muted)}
+.toolbar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px}
+.toolbar button{font:inherit;font-size:12px;border:1px solid var(--line);background:#fff;border-radius:8px;padding:4px 10px;cursor:pointer;color:var(--ink)}
+.toolbar button:hover{border-color:var(--accent);color:var(--accent)}
+.toolbar .hint{color:var(--muted);font-size:12px}
+details.item{border:1px solid var(--line);border-radius:12px;margin:10px 0;background:#fff;overflow:hidden}
+details.item[open]{box-shadow:0 1px 2px rgba(16,24,40,.04)}
+details.item>summary{list-style:none;cursor:pointer;display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:12px 16px;background:#fbfbfe}
+details.item>summary::-webkit-details-marker{display:none}
+details.item>summary .chev{width:0;height:0;border-left:6px solid #9aa1b2;border-top:4px solid transparent;border-bottom:4px solid transparent;transition:transform .15s;flex:none}
+details.item[open]>summary .chev{transform:rotate(90deg)}
+details.item>summary .no{font-weight:700;color:var(--accent);font-variant-numeric:tabular-nums;font-size:13px}
+details.item>summary .nm{font-weight:600;font-size:15px}
+details.item>summary .stat{margin-left:auto;color:var(--muted);font-size:12px;white-space:nowrap}
+.badge{font-size:12px;padding:1px 9px;border-radius:999px;background:var(--accent-soft);color:var(--accent);white-space:nowrap}
+.badge.att{background:var(--warn-bg);color:var(--warn-ink);border:1px solid var(--warn-line)}
+.item-body{padding:0 16px 14px;border-top:1px dashed var(--line)}
+.item-body p{margin:10px 0 4px;font-size:13px;color:#374151}
+.item-body p .k{color:var(--muted)}
+.item-body .note-att{color:var(--warn-ink)}
+.diff{border:1px solid var(--line);border-radius:10px;background:#fcfcfe;padding:8px 0;overflow-x:auto;font-family:"SFMono-Regular",Consolas,"Liberation Mono",Menlo,monospace;font-size:12.5px;line-height:1.75}
+.ln{display:flex;padding:0 12px;white-space:pre-wrap;word-break:break-word}
+.ln .mk{flex:none;width:2ch;text-align:center;user-select:none;color:#9aa1b2;font-weight:700}
+.ln .tx{flex:1;min-width:0}
+.ln.eq{color:#4b5563}
+.ln.del{background:var(--del-bg)}
+.ln.del .mk{color:var(--del-mark)}
+.ln.ins{background:var(--ins-bg)}
+.ln.ins .mk{color:var(--ins-mark)}
+del{text-decoration:none;background:var(--del-hl);border-radius:3px;padding:0 1px}
+ins{text-decoration:none;background:var(--ins-hl);border-radius:3px;padding:0 1px}
+.ln.gap{position:relative;justify-content:center;color:#9aa1b2;font-size:12px;padding:2px 0;user-select:none}
+.ln.gap span{background:#fff;padding:0 10px;position:relative}
+.ln.gap:before{content:"";position:absolute;left:16px;right:16px;top:50%;border-top:1px dashed var(--line)}
+footer{color:var(--muted);font-size:12px;margin-top:20px;line-height:1.8}
+@media (max-width:720px){.cards{grid-template-columns:repeat(2,1fr)}header.top{padding:18px}section{padding:16px}}
+@media print{body{background:#fff}nav.tabs,.toolbar{display:none}details.item{break-inside:avoid}details.item>summary{list-style:none}}
+"""
+
+REPORT_JS = """
+(function(){
+  var btns=document.querySelectorAll('[data-act]');
+  btns.forEach(function(b){
+    b.addEventListener('click',function(){
+      var act=b.getAttribute('data-act');
+      document.querySelectorAll('details.item').forEach(function(d){
+        if(act==='open') d.open=true;
+        else if(act==='close') d.open=false;
+        else if(act==='attn') d.open = d.getAttribute('data-attn')==='1';
+      });
+    });
+  });
+})();
+"""
+
+
+def _html_item(rec: dict, idx: int) -> str:
+    name = rec["name"] or "（未命名）"
+    att = attention_reasons(rec)
+    desc = ACTION_DESC.get(rec["action"], "")
+    notes = []
+    for w in info_reasons(rec):
+        notes.append(f'<p><span class="k">提示：</span>{esc(w)}</p>')
+    for w in att:
+        notes.append(f'<p class="note-att">⚠️ 需人工确认：{esc(w)}</p>')
+    badge_att = '<span class="badge att">需确认</span>' if att else ""
+    return f"""
+<details class="item" open data-attn="{1 if att else 0}">
+  <summary>
+    <span class="chev"></span>
+    <span class="no">{idx:02d}</span>
+    <span class="nm">{esc(name)}</span>
+    <code>{esc(rec['id'])}</code>
+    <span class="badge">{esc(label_of(rec))}</span>
+    {badge_att}
+    <span class="stat">{esc(diff_stat_text(rec['diff']))}</span>
+  </summary>
+  <div class="item-body">
+    <p><span class="k">处理方式：</span>{esc(desc)}</p>
+    {''.join(notes)}
+    {diff_html(rec['diff'])}
+  </div>
+</details>"""
+
+
+def build_html_report(ctx: dict) -> str:
+    records = ctx["records"]
+    per = ctx["per"]
+    title = ctx["title"]
+    total = ctx["total"]
+    changed = sum(1 for r in records if r["changed"])
+    unchanged = len(records) - changed
+    att = [r for r in records if attention_reasons(r)]
+    norm = ctx["norm"]
+
+    parts = []
+    A = parts.append
+    A('<!DOCTYPE html>')
+    A('<html lang="zh-CN"><head><meta charset="utf-8">')
+    A('<meta name="viewport" content="width=device-width, initial-scale=1">')
+    A(f'<title>资产提示词修改报告{" · " + esc(title) if title else ""}</title>')
+    A(f'<style>{REPORT_CSS}</style></head><body><div class="wrap">')
+
+    A('<header class="top">')
+    A(f'<h1>资产提示词修改报告{" · " + esc(title) if title else ""}</h1>')
+    A('<div class="meta">')
+    A(f'<span>输入 <code>{esc(ctx["in_name"])}</code></span>')
+    A(f'<span>输出 <code>{esc(ctx["out_name"])}</code></span>')
+    A(f'<span>生成时间 {esc(ctx["generated_at"])}</span>')
+    A(f'<span>规则 manju-asset-prompt-rewriter</span>')
+    A('</div></header>')
+
+    A('<nav class="tabs">')
+    A('<a href="#overview">总览</a>')
+    A(f'<a href="#attention">需人工确认 {len(att)}</a>')
+    for kind in KIND_ORDER:
+        if per.get(kind):
+            n = sum(1 for r in records if r["kind"] == kind and r["changed"])
+            A(f'<a href="#sec-{kind}">{KIND_LABELS[kind]}（改 {n}）</a>')
+    A(f'<a href="#unchanged">未改动 {unchanged}</a>')
+    A('</nav>')
+
+    # 总览
+    A('<section id="overview">')
+    A('<h2>总览</h2>')
+    A('<div class="cards">')
+    A(f'<div class="card"><div class="num">{total}</div><div class="lbl">提示词总数</div></div>')
+    A(f'<div class="card"><div class="num">{changed}</div><div class="lbl">已修改</div></div>')
+    A(f'<div class="card"><div class="num">{unchanged}</div><div class="lbl">未改动</div></div>')
+    A(f'<div class="card{" warn" if att else ""}"><div class="num">{len(att)}</div><div class="lbl">需人工确认</div></div>')
+    A('</div>')
+    if norm["rows"]:
+        A(f'<p style="color:var(--muted);font-size:13px;margin:0 0 10px">规范化：{norm["rows"]} 条提示词里的字面 '
+          f'<code>\\n</code> / <code>\\t</code>（共 {norm["hits"]} 处）已还原为真实换行 / 空格。</p>')
+    A('<table><thead><tr><th>类别</th><th class="n">总数</th><th class="n">已修改</th><th class="n">未改动</th>'
+      '<th class="n">需确认</th><th>处理方式</th></tr></thead><tbody>')
+    for kind in KIND_ORDER:
+        st = per.get(kind)
+        if not st:
+            continue
+        acts = "；".join(f"{esc(ACTION_LABELS.get(k, k))} × {v}" for k, v in st["actions"].most_common())
+        A(f'<tr><td>{KIND_LABELS[kind]} <code>{kind}</code></td><td class="n">{st["total"]}</td>'
+          f'<td class="n">{st["changed"]}</td><td class="n">{st["unchanged"]}</td>'
+          f'<td class="n">{len(st["attention"])}</td><td>{acts or "无变更"}</td></tr>')
+    A('</tbody></table></section>')
+
+    # 需确认
+    A(f'<section id="attention"><h2>需要人工确认 <span class="count">{len(att)} 条</span></h2>')
+    if not att:
+        A('<p class="empty">无。</p>')
+    else:
+        A('<ul class="att-list">')
+        for r in att:
+            name = r["name"] or "（未命名）"
+            why = "<br>".join(esc(w) for w in attention_reasons(r))
+            A(f'<li><div class="who">{KIND_LABELS.get(r["kind"], r["kind"])} · {esc(name)} '
+              f'<code>{esc(r["id"])}</code> · {esc(label_of(r))}</div><div class="why">{why}</div></li>')
+        A('</ul>')
+    A('</section>')
+
+    # 逐条对比
+    A('<section id="changes"><h2>逐条改动对比</h2>')
+    A('<div class="toolbar">')
+    A('<button type="button" data-act="open">展开全部</button>')
+    A('<button type="button" data-act="close">折叠全部</button>')
+    A('<button type="button" data-act="attn">只看需确认</button>')
+    A('<span class="hint">红色删除线 = 改前，绿色 = 改后；行内深色块为具体变化字符</span>')
+    A('</div>')
+    for kind in KIND_ORDER:
+        st = per.get(kind)
+        if not st:
+            continue
+        items = [r for r in records if r["kind"] == kind and r["changed"]]
+        A(f'<h3 id="sec-{kind}">{KIND_LABELS[kind]}（共 {st["total"]} 条，修改 {len(items)} 条）</h3>')
+        if not items:
+            A('<p class="empty">无需改动。</p>')
+            continue
+        for n, r in enumerate(items, 1):
+            A(_html_item(r, n))
+    A('</section>')
+
+    # 未改动
+    fixed = [r for r in records if not r["changed"]]
+    A(f'<section id="unchanged"><h2>未改动条目 <span class="count">{len(fixed)} 条</span></h2>')
+    if not fixed:
+        A('<p class="empty">无。</p>')
+    else:
+        A('<table><thead><tr><th class="n">#</th><th>类别</th><th>名称</th><th>ID</th><th>原因</th></tr></thead><tbody>')
+        for n, r in enumerate(fixed, 1):
+            reason = label_of(r)
+            if r["warns"]:
+                reason += "：" + "；".join(r["warns"])
+            A(f'<tr><td class="n">{n}</td><td>{KIND_LABELS.get(r["kind"], r["kind"])}</td>'
+              f'<td>{esc(r["name"])}</td><td><code>{esc(r["id"])}</code></td><td>{esc(reason)}</td></tr>')
+        A('</tbody></table>')
+    A('</section>')
+
+    A('<footer>说明：对比中的 <code>-</code> 行是修改前、<code>+</code> 行是修改后，未列出的行与原文一致；'
+      '原提示词里若含字面 <code>\\n</code>，对比时按真实换行展开对齐。'
+      'JSON 本身只改动了 <code>rows[].prompt</code>，其余字段与行顺序均未变化。</footer>')
+    A(f'</div><script>{REPORT_JS}</script></body></html>')
+    return "\n".join(parts)
+
+
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="按漫剧工坊资产提示词规则改写导出 JSON 的提示词")
+    ap = argparse.ArgumentParser(description="按漫剧工坊资产提示词规则改写导出 JSON 的提示词，并生成修改报告")
     ap.add_argument("input", help="插件导出的提示词 JSON 路径")
     ap.add_argument("-o", "--output", help="输出 JSON 路径（默认同目录：剧名-资产提示词-共N个-已修改.json）")
+    ap.add_argument("--report", help="Markdown 报告路径（默认同目录：剧名-资产提示词-共N个-修改报告.md）")
+    ap.add_argument("--html-report", help="HTML 报告路径（默认同目录：剧名-资产提示词-共N个-修改报告.html）")
+    ap.add_argument("--no-html", action="store_true", help="不生成 HTML 报告（只生成 Markdown）")
+    ap.add_argument("--no-report", action="store_true", help="不生成任何报告文件（只在终端打印摘要）")
     ap.add_argument("--keep-prop-conflicts", action="store_true", help="保留道具原句里的冲突禁止项（默认会清理）")
     args = ap.parse_args(argv)
 
@@ -260,11 +847,9 @@ def main(argv=None):
     snapshot = [dict(r) for r in rows]
 
     kind_count = Counter()
-    act = defaultdict(Counter)
-    skipped = defaultdict(list)
-    notes = defaultdict(list)
     norm_rows = 0
     norm_hits = 0
+    records = []
 
     for i, row in enumerate(rows):
         if not isinstance(row, dict):
@@ -274,12 +859,13 @@ def main(argv=None):
         prompt = row.get("prompt")
         if not isinstance(prompt, str):
             continue
+        original = prompt
         fixed = normalize_text(prompt)
-        if fixed != prompt:
+        row_normed = fixed != prompt
+        if row_normed:
             norm_rows += 1
             norm_hits += len(re.findall(r"\\[nrt]", prompt))
-            notes[kind].append(f"{row.get('name', '')}（{row.get('id', '')}）：已把字面 \\n / \\t 还原成真实换行/空格")
-        prompt = fixed
+            prompt = fixed
         if kind == "characters":
             new, action, warns = modify_character(prompt)
         elif kind == "scenes":
@@ -288,13 +874,25 @@ def main(argv=None):
             new, action, warns = modify_prop(prompt)
         else:
             continue
-        act[kind][action] += 1
         rows[i]["prompt"] = new
-        label = f"{row.get('name', '')}（{row.get('id', '')}）"
-        if action.startswith("skipped") or action == "append-composition-fallback":
-            skipped[kind].append(label + "：" + "；".join(warns))
-        elif warns:
-            notes[kind].append(label + "：" + "；".join(warns))
+        rec = {
+            "kind": kind,
+            "id": row.get("id", ""),
+            "name": row.get("name", ""),
+            "field": row.get("field", ""),
+            "action": action,
+            "warns": list(warns),
+            "before": original,
+            "after": new,
+            "changed": original != new,
+        }
+        if rec["changed"]:
+            if row_normed:
+                rec["warns"].insert(0, "已把字面 \\n / \\t 还原成真实换行/空格")
+            # 含字面 \n 的旧提示词：对比时先按真实换行展开，便于和新文本逐段对齐
+            diff_from = normalize_text(original) if row_normed else original
+            rec["diff"] = build_diff(diff_from, new)
+        records.append(rec)
 
     # 自检：除 prompt 外不得改动任何内容
     for before, after in zip(snapshot, rows):
@@ -309,39 +907,58 @@ def main(argv=None):
     out_path.write_text(out_text, encoding="utf-8")
 
     # ---------------------------- 报告 ----------------------------
+    per = summarize(records, kind_count)
+    total = sum(kind_count.values())
+    ctx = {
+        "title": data.get("title") or "",
+        "in_name": in_path.name,
+        "out_name": out_path.name,
+        "in_path": in_path,
+        "out_path": out_path,
+        "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "records": records,
+        "per": per,
+        "total": total,
+        "norm": {"rows": norm_rows, "hits": norm_hits},
+    }
+
+    md_path = html_path = None
+    if not args.no_report:
+        md_def, html_def = default_report_paths(out_path)
+        md_path = Path(args.report) if args.report else md_def
+        md_path.write_text(build_markdown_report(ctx), encoding="utf-8")
+        if not args.no_html:
+            html_path = Path(args.html_report) if args.html_report else html_def
+            html_path.write_text(build_html_report(ctx), encoding="utf-8")
+
+    # 终端摘要
+    changed = sum(1 for r in records if r["changed"])
+    att = [r for r in records if attention_reasons(r)]
     print(f"输入：{in_path}")
     print(f"输出：{out_path}")
-    total = sum(kind_count.values())
     print("总数：{} 条（{}）".format(total, " / ".join(f"{k} {v}" for k, v in kind_count.items())))
+    print(f"已修改 {changed} 条，未改动 {len(records) - changed} 条，需人工确认 {len(att)} 条")
     if norm_rows:
         print(f"规范化：{norm_rows} 条提示词里的字面转义符（\\n / \\t 共 {norm_hits} 处）已还原为真实换行/空格")
 
-    labels = {
-        "insert-before-forbidden": "插到【禁止项】上方",
-        "replace-composition-section": "替换【构图】整段",
-        "replace-embedded-composition": "改写内嵌构图句",
-        "already-applied-cleanup": "已是新版 + 清理残留旧句",
-        "append-composition-fallback": "未找到旧构图，直接追加（需人工 check）",
-        "skipped-placeholder": "跳过（占位/无法识别）",
-        "already-applied": "已是新版，跳过",
-        "prepend-layout-paragraph": "开头加三视图排版段",
-        "replace-standing-line": "替换旧站位句",
-        "prepend-scene-rule": "开头加机位段",
-    }
-    for kind in ("characters", "scenes", "props"):
-        if not kind_count.get(kind):
+    for kind in KIND_ORDER:
+        st = per.get(kind)
+        if not st:
             continue
-        parts = [f"{labels.get(k, k)} {v}" for k, v in act[kind].items()]
-        print(f"{kind}：{kind_count[kind]} 条 → " + ("，".join(parts) if parts else "无变更"))
-        for line in skipped[kind]:
-            print("  · 跳过/注意：" + line)
-        if notes[kind]:
-            print(f"  · 提示（共 {len(notes[kind])} 条）：")
-            for line in notes[kind][:20]:
-                print("    - " + line)
-            if len(notes[kind]) > 20:
-                print(f"    - ……其余 {len(notes[kind]) - 20} 条同类")
+        parts = [f"{ACTION_LABELS.get(k, k)} {v}" for k, v in st["actions"].items()]
+        print(f"{KIND_LABELS[kind]}（{kind}）：{st['total']} 条 → " + ("，".join(parts) if parts else "无变更"))
+        att_k = st["attention"]
+        if att_k:
+            print(f"  · 需人工确认 {len(att_k)} 条：")
+            for r in att_k[:10]:
+                print(f"    - {r['name']}（{r['id']}）：{'；'.join(attention_reasons(r))}")
+            if len(att_k) > 10:
+                print(f"    - ……其余 {len(att_k) - 10} 条见报告")
     print("自检：除 rows[].prompt 外，其它字段与原文完全一致 ✓")
+    if md_path:
+        print(f"报告（Markdown）：{md_path}")
+    if html_path:
+        print(f"报告（HTML）：{html_path}")
     return 0
 
 
