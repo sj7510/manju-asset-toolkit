@@ -26,7 +26,7 @@ CHAR_LINES = [
     "画面左侧40%为人物正脸特写，五官清晰，表情自然，直视镜头。",
     "画面右侧60%从左到右依次排列人物正视图、90度侧视图、背视图。正视图与侧视图去头，从衣领开始展示，背视图保留完整头部及发型。",
     "人物自然站立，双臂自然下垂，双脚平行，三视图等比例、等间距、肩线对齐、脚底对齐，服装保持一致。",
-    "去除所有配饰及手持道具，无文字、无商标、无水印、无违禁物品，禁止人物重叠、遮挡、裁脚。背景纯白，无分割线，无条纹。",
+    "去除所有配饰及手持道具，禁止佩戴任何首饰、手表、眼镜、包袋等配饰，不手持任何物品；无文字、无商标、无水印、无违禁物品，禁止人物重叠、遮挡、裁脚。背景纯白，无分割线，无条纹。",
 ]
 CHAR_BLOCK = "\n\n".join(CHAR_LINES)
 CHAR_SECTION = "【构图】16:9横构图。" + CHAR_LINES[0] + "\n\n" + "\n\n".join(CHAR_LINES[1:])
@@ -36,6 +36,15 @@ PROP_RULE = (
     "三视图排版，专业概念设计展示版式。构图：同一道具的三个完整视角横向并排——正面、侧面、背面，"
     "等距排列、高度对齐、尺寸一致。纯白无缝背景，无地面投影，干净柔和的影棚光线。三个视角中道具设定完全一致，"
     "形状、比例、颜色、细节在每个视角中相同。道具在各画面中居中，完整入镜不裁切，四周留有充足白边。焦点清晰，细节丰富。"
+)
+
+# 原文里若强调“清晰可读 / 字样”等，和模糊规则方向相反，在报告里提示
+CLEAR_TEXT_HINT = re.compile(r"清晰可读|清晰可辨|清楚可读|字迹清晰|清晰、工整|可辨识|字样")
+
+# 纸张/平面类道具：不做三视图，改用文字模糊规则，加在整段最前面
+PAPER_BLUR_RULE = (
+    "文字处理：纸面/牌面上的所有文字、数字、手写内容、签名与盖章一律做模糊虚化处理，只保留隐约的字体轮廓与排版痕迹，"
+    "不出现任何可辨认、可读的具体文字内容；即使下方描述提到具体字样或清晰字体，也一律按模糊不可读呈现。"
 )
 
 # 场景：加在整段最前面
@@ -56,24 +65,19 @@ PAPER_HINTS = (
     "发票", "收据", "借条", "收条", "传单", "海报", "地图", "卷轴", "钞票", "账", "截图", "清单",
     "记录", "同意书", "说明书", "标签", "通知", "方案", "原件", "本", "稿", "名片",
 )
-ROUND_HINTS = (
-    "球", "珠", "丸", "苹果", "橘", "橙", "梨", "桃", "西瓜", "柠檬", "玉镯", "手镯", "戒指", "环",
-    "轮胎", "蛋", "灯泡",
-)
 
 
 def guess_prop_type(name: str, prompt: str = ""):
-    """给 --list-props 的疑似标签（只看道具名，仅提示；是否跳过由 AI 逐条判断）。"""
+    """给 --list-props 的疑似标签（只看道具名，仅提示；是否跳过由 AI 逐条判断）。
+    只有纸张/平面类才可能不做三视图，其余道具（含球体、圆柱等）一律照做三视图。"""
     name = str(name or "")
     tags = []
     if any(k in name for k in PAPER_HINTS if not (k == "书" and "书包" in name)):
         tags.append("疑似纸张/平面")
-    if any(k in name for k in ROUND_HINTS):
-        tags.append("疑似球体/旋转对称")
     return tags
 
 
-NO_THREE_ACTIONS = ("skip-three-view", "removed-layout-by-judgment")
+PAPER_ACTIONS = ("paper-blur", "paper-blur-remove-layout", "paper-remove-layout")
 
 
 def parse_skip_specs(specs):
@@ -84,7 +88,7 @@ def parse_skip_specs(specs):
             item = item.strip()
             if not item:
                 continue
-            key, reason = item, "AI 判断纸张/球形，各角度基本一致，无需三视图"
+            key, reason = item, "纸张/平面类，无需三视图"
             for sep in ("=", "：", ":"):
                 if sep in item:
                     k, r = item.split(sep, 1)
@@ -146,6 +150,117 @@ def normalize_stance(text: str):
     return out, count
 
 
+OLD_ACC_SENT = "去除所有配饰及手持道具，无文字"
+NEW_ACC_SENT = "去除所有配饰及手持道具，禁止佩戴任何首饰、手表、眼镜、包袋等配饰，不手持任何物品；无文字"
+
+# 人物一律不允许任何配饰 / 手持道具：
+# 1) 「配饰：…」「道具：…」这类整句（行首、段中、句号后都可能出现）
+ACC_CLAUSE = re.compile(
+    r"(^|\n|。|；)\s*(?:配饰|饰品|道具|手持道具|配饰与道具|配饰及道具)\s*[：:][^。\n]*。?"
+)
+# 2) 【配饰】整小节
+ACC_SECTION = re.compile(r"\n*【(?:配饰|饰品|配饰与道具|配饰及道具|道具)】[^\n]*\n*")
+# 删完描写后，正文里仍可能残留的配饰相关词（只提示人工确认，不自动改句）
+ACC_RESIDUE_WORDS = (
+    "配饰", "饰品", "首饰", "银饰", "金饰", "手表", "腕表", "怀表", "耳钉", "耳环", "项链", "手链",
+    "手镯", "玉镯", "戒指", "眼镜", "墨镜", "老花镜", "袖扣", "工牌", "胸针", "发卡", "发饰",
+    "领带", "领结", "书包", "背包", "挎包", "包袋", "玩具", "手包", "提包", "雨伞", "拐杖", "手持",
+)
+
+
+def strip_accessories(text: str):
+    """删除人物提示词里的配饰 / 手持道具描写，返回 (新文本, 删除处数, 删掉的片段标签)。"""
+    out = text
+    items = []
+
+    def _cut_section(m):
+        items.append("【配饰】小节")
+        return "\n\n"
+
+    out = ACC_SECTION.sub(_cut_section, out)
+
+    def _cut_clause(m):
+        seg = m.group(0)[len(m.group(1)):].strip()
+        label = re.split(r"[：:]", seg, maxsplit=1)[0].strip()
+        items.append(label + "段")
+        return m.group(1)
+
+    out = ACC_CLAUSE.sub(_cut_clause, out)
+    if out != text:
+        out = re.sub(r"[，,]\s*[，,]", "，", out)
+        out = re.sub(r"[；;]\s*(?=。|\n|$)", "", out)
+        out = re.sub(r"[，,]\s*([。；])", r"\1", out)
+        out = re.sub(r"\n{3,}", "\n\n", out)
+    return out, len(items), items
+
+
+# 正文（服装 / 气质等段落）里仍写着的配饰，自动删掉对应的列举项或分句
+ACC_WORDS = (
+    "领带", "领结", "袖扣", "袖钉", "领针", "胸针", "发卡", "发夹", "发饰", "头饰",
+    "耳环", "耳钉", "耳坠", "项链", "吊坠", "手链", "手镯", "玉镯", "戒指",
+    "手表", "腕表", "怀表", "眼镜", "墨镜", "老花镜", "太阳镜",
+    "银饰", "金饰", "首饰", "饰品", "书包", "背包", "挎包", "手包", "提包", "钱包",
+)
+ACC_TOKEN = "(?:" + "|".join(ACC_WORDS) + ")"
+
+
+def strip_accessory_mentions(text: str):
+    """删掉服装/气质等正文里提到的配饰：先删含配饰词的括号注释，再删含配饰词的列举项/分句。
+    标准禁止句（已带「禁止佩戴任何首饰、手表、眼镜…」）原样保留。"""
+    hits = []
+
+    def _keep(m):
+        return "\x00" + str(len(hits) - 1) + "\x00"
+
+    out = text
+    guards = []
+    for g in (NEW_ACC_SENT, OLD_ACC_SENT, "去除所有配饰及手持道具"):
+        if g in out:
+            token = "\x01G%d\x01" % len(guards)
+            guards.append((token, g))
+            out = out.replace(g, token)
+
+    def _paren(m):
+        hits.append(m.group(0).strip("（）()"))
+        return ""
+
+    out = re.sub(r"[（(][^（）()]*" + ACC_TOKEN + r"[^（）()]*[）)]", _paren, out)
+
+    def _item(m):
+        frag = m.group(0)[len(m.group("sep")):].strip()
+        if frag:
+            hits.append(frag[:40])
+        return m.group("sep")
+
+    out = re.sub(
+        r"(?P<sep>^|[、，：；。\n])[^、，：；。\n]*" + ACC_TOKEN + r"[^、，：；。\n]*",
+        _item, out,
+    )
+    if hits:
+        for a, b in (("，。", "。"), ("；。", "。"), ("、。", "。"), ("：。", "。"),
+                     ("、，", "，"), ("，、", "，"), ("；，", "；"), ("，；", "；"),
+                     ("：，", "："), ("：；", "："), ("；；", "；"), ("，，", "，"),
+                     ("、、", "、"), ("：、", "：")):
+            while a in out:
+                out = out.replace(a, b)
+        out = re.sub(r"\n{3,}", "\n\n", out)
+    for token, g in guards:
+        out = out.replace(token, g)
+    return out, hits
+
+
+def accessory_residue(text: str):
+    """删完配饰描写后，正文里仍出现的配饰相关词（排除标准禁止句本身）。"""
+    body = text
+    for sent in (CHAR_LINES[3], CHAR_SECTION, CHAR_BLOCK, NEW_ACC_SENT, OLD_ACC_SENT, "去除所有配饰及手持道具"):
+        body = body.replace(sent, "")
+    hits = []
+    for w in ACC_RESIDUE_WORDS:
+        if w in body and w not in hits:
+            hits.append(w)
+    return hits
+
+
 def char_warnings(text: str):
     warns = []
     if "证件照" in text:
@@ -156,20 +271,14 @@ def char_warnings(text: str):
         warns.append("残留旧姿态「身体微侧」")
     if re.search(r"(?:配饰|道具)\s*[：:]", text):
         warns.append("仍含配饰/道具描写（规则要求去除配饰及手持道具，建议人工确认是否删掉）")
+    hits = accessory_residue(text)
+    if hits:
+        warns.append("仍含配饰相关词：" + "、".join(hits) + "（配饰描写已整句删除，这是正文残留，建议人工确认是否再改）")
     return warns
 
 
-def _finish_character(new: str, action: str):
-    new, stance_n = normalize_stance(new)
-    warns = char_warnings(new)
-    if stance_n:
-        warns.append(f"已清理旧姿态表述 {stance_n} 处")
-    return new, action, warns
-
-
 def cleanup_character(p: str):
-    """已是新版的人物提示词，仍可能残留旧句（手改拼贴、复制带转义等）。
-    只清两类确定冲突：含「证件照」的旧构图句、旧姿态表述。返回 (文本, 说明)。"""
+    """已是新版的人物提示词，仍可能残留旧句 / 旧禁止句。返回 (文本, 提示列表)。"""
     warns = []
     out = p
     if "证件照" in out:
@@ -180,7 +289,21 @@ def cleanup_character(p: str):
     out, n = normalize_stance(out)
     if n:
         warns.append(f"已清理旧姿态表述 {n} 处")
+    if "禁止佩戴任何首饰" not in out and OLD_ACC_SENT in out:
+        out = out.replace(OLD_ACC_SENT, NEW_ACC_SENT, 1)
+        warns.append("已把配饰禁止句更新为「禁止佩戴任何首饰、手表、眼镜、包袋等配饰」")
+    out, acc_hits = strip_accessory_mentions(out)
+    if acc_hits:
+        wins = list(dict.fromkeys(acc_hits))
+        warns.append("已删除正文里的配饰描写：" + "、".join(wins[:6]) + (" 等" if len(wins) > 6 else ""))
     return out, warns
+
+
+def _char_result(new, action, acc_warn="", extra=()):
+    out, warns = cleanup_character(new)
+    warns = ([acc_warn] if acc_warn else []) + list(extra) + warns
+    warns.extend(w for w in char_warnings(out) if not w.startswith("残留旧"))
+    return out, action, warns
 
 
 def modify_character(prompt: str):
@@ -190,59 +313,83 @@ def modify_character(prompt: str):
     if len(s) < 30 or not any(k in p for k in ("三视图", "证件照", "【构图】", "【禁止项】")):
         return p, "skipped-placeholder", ["提示词过短或不像人物设定（疑似占位），保持原样"]
 
-    # 幂等：已经改过就不再动；但仍清理残留的旧句/旧姿态
-    if "画面左侧40%为人物正脸特写" in p and "正视图与侧视图去头，从衣领开始展示" in p:
-        out, warns = cleanup_character(p)
-        if out != p:
-            return out, "already-applied-cleanup", warns
-        return p, "already-applied", []
+    # 人物任何造型都不允许配饰 / 手持道具：先删掉相关描写（所有分支共用）
+    base, acc_n, acc_items = strip_accessories(p)
+    acc_warn = f"已删除配饰/手持道具描写 {acc_n} 处（{'、'.join(acc_items)}）" if acc_n else ""
+
+    # 幂等：已经改过就不再套规则；但仍清理残留的旧句/旧姿态/配饰
+    if "画面左侧40%为人物正脸特写" in base and "正视图与侧视图去头，从衣领开始展示" in base:
+        out, warns = cleanup_character(base)
+        extra = ([acc_warn] if acc_warn else []) + list(warns)
+        extra.extend(w for w in char_warnings(out) if not w.startswith("残留旧"))
+        return out, ("already-applied-cleanup" if out != p else "already-applied"), extra
 
     # 情况 A：有【禁止项】→ 加到它上面
-    if "【禁止项】" in p:
-        idx = p.find("【禁止项】")
-        head = p[:idx].rstrip("\n")
-        tail = p[idx:]
+    if "【禁止项】" in base:
+        idx = base.find("【禁止项】")
+        head = base[:idx].rstrip("\n")
+        tail = base[idx:]
         new = (head + "\n\n" if head else "") + CHAR_BLOCK + "\n\n" + tail
-        return _finish_character(new, "insert-before-forbidden")
+        return _char_result(new, "insert-before-forbidden", acc_warn)
 
     # 情况 B1：有【构图】小节 → 整段替换
-    m = COMP_SECTION.search(p)
+    m = COMP_SECTION.search(base)
     if m:
-        new = p[:m.start()] + CHAR_SECTION + p[m.end():]
-        return _finish_character(new, "replace-composition-section")
+        new = base[:m.start()] + CHAR_SECTION + base[m.end():]
+        return _char_result(new, "replace-composition-section", acc_warn)
 
     # 情况 B2：构图句嵌在段落里 → 删掉旧句，在原段落后面补【构图】块
-    m = COMP_EMBED.search(p)
+    m = COMP_EMBED.search(base)
     if m:
-        para_start = p.rfind("\n\n", 0, m.start()) + 2
-        para_end = p.find("\n\n", m.end())
+        para_start = base.rfind("\n\n", 0, m.start()) + 2
+        para_end = base.find("\n\n", m.end())
         if para_end < 0:
-            para_end = len(p)
-        para = p[para_start:para_end]
+            para_end = len(base)
+        para = base[para_start:para_end]
         cleaned = COMP_EMBED.sub("", para, count=1)
         cleaned = clean_punct(cleaned).strip().strip("，,、 ")
         new_para = (cleaned + "\n\n" if cleaned else "") + CHAR_SECTION
-        new = p[:para_start] + new_para + p[para_end:]
-        return _finish_character(new, "replace-embedded-composition")
+        new = base[:para_start] + new_para + base[para_end:]
+        return _char_result(new, "replace-embedded-composition", acc_warn)
 
     # 兜底：找不到旧构图，直接追加（会出现在报告里，需人工看一眼）
-    new = p.rstrip() + "\n\n" + CHAR_SECTION
-    out, action, warns = _finish_character(new, "append-composition-fallback")
-    return out, action, warns + ["未找到旧构图段，已直接追加【构图】"]
+    new = base.rstrip() + "\n\n" + CHAR_SECTION
+    return _char_result(new, "append-composition-fallback", acc_warn, ["未找到旧构图段，已直接追加【构图】"])
 
 
-def modify_prop(prompt: str, skip_reason: str = ""):
-    """skip_reason 非空 = AI 判断该道具不需要三视图：不加排版段，保留原文；
-    如果原文已是本脚本加过三视图版的产物，则把那段移除恢复原文。"""
+def modify_prop(prompt: str, paper_reason: str = ""):
+    """paper_reason 非空（或原文已带 PAPER_BLUR_RULE）= 纸张/平面类道具：
+    不做三视图、不加三视图排版段；把「文字模糊」规则放到整段最前面。
+    若原文之前加过三视图排版段，则把那一段移除。其余道具（含球体等）照旧做三视图。"""
     p = prompt or ""
-    if skip_reason:
-        if p.startswith(PROP_RULE):
-            body = p[len(PROP_RULE):].lstrip("\n")
-            return body, "removed-layout-by-judgment", [
-                f"AI 判断无需三视图（{skip_reason}），已移除原先加上的三视图排版段"
-            ]
-        return p, "skip-three-view", [f"AI 判断无需三视图（{skip_reason}），保留原提示词"]
-    if "三视图排版，专业概念设计展示版式" in p:
+    has_blur = PAPER_BLUR_RULE in p
+
+    if paper_reason or has_blur:
+        body = p
+        removed_layout = False
+        if PROP_RULE in body:
+            body = body.replace(PROP_RULE, "", 1).lstrip("\n")
+            removed_layout = True
+        warns = []
+        if paper_reason:
+            warns.append(f"纸张/平面类道具（{paper_reason}），不做三视图")
+        if not has_blur:
+            body = PAPER_BLUR_RULE + "\n" + body.lstrip("\n")
+        if removed_layout and has_blur:
+            action = "paper-remove-layout"
+        elif removed_layout:
+            action = "paper-blur-remove-layout"
+        elif has_blur:
+            action = "already-applied"
+        else:
+            action = "paper-blur"
+        if removed_layout:
+            warns.append("已移除此前加上的三视图排版段")
+        if CLEAR_TEXT_HINT.search(body.replace(PAPER_BLUR_RULE, "")):
+            warns.append("原文含“清晰可读 / 字样”等清晰文字描述，已由开头文字模糊规则覆盖；若出图仍清晰可手动删掉原文对应句")
+        return body, action, warns
+
+    if PROP_RULE in p:
         return p, "already-applied", []
     body = p.lstrip("\n")
 
@@ -321,8 +468,9 @@ ACTION_LABELS = {
     "prepend-layout-paragraph": "开头加三视图排版段",
     "replace-standing-line": "替换旧站位句",
     "prepend-scene-rule": "开头加机位段",
-    "skip-three-view": "按判断无需三视图（保留原文）",
-    "removed-layout-by-judgment": "按判断无需三视图（移除原三视图段）",
+    "paper-blur": "纸张类：加文字模糊段（不做三视图）",
+    "paper-blur-remove-layout": "纸张类：移除原三视图段 + 加文字模糊段",
+    "paper-remove-layout": "纸张类：移除原三视图段",
 }
 
 ACTION_DESC = {
@@ -336,8 +484,9 @@ ACTION_DESC = {
     "prepend-layout-paragraph": "在整段最前面加上「三视图排版」段，并清理了冲突的禁止项",
     "replace-standing-line": "把开头的旧站位短句替换成规则里的长机位段",
     "prepend-scene-rule": "在整段最前面加上机位段「观察者位于场景正前方入口开阔处…」",
-    "skip-three-view": "AI 判断该道具为纸张/平面类或球体/旋转对称类，各角度基本一致，不需要三视图；原提示词保持不变",
-    "removed-layout-by-judgment": "AI 判断该道具不需要三视图，已移除此前加上的三视图排版段，恢复原提示词",
+    "paper-blur": "纸张/平面类道具不做三视图；在整段最前面加「文字处理」规则：纸面文字全部模糊虚化，只保留隐约字体轮廓，不出现可辨认的具体内容",
+    "paper-blur-remove-layout": "纸张/平面类道具原先加过三视图排版段，已移除，并在整段最前面加「文字处理」模糊规则",
+    "paper-remove-layout": "纸张/平面类道具已有文字模糊规则，本次仅移除原先加上的三视图排版段",
 }
 
 ATTENTION_MARKS = ("仍含", "未找到", "跳过", "占位", "建议人工")
@@ -531,7 +680,7 @@ def build_markdown_report(ctx: dict) -> str:
     changed = sum(1 for r in records if r["changed"])
     unchanged = len(records) - changed
     att = [r for r in records if attention_reasons(r)]
-    skip3 = [r for r in records if r["action"] in NO_THREE_ACTIONS]
+    paper_items = [r for r in records if r.get("paper")]
     norm = ctx["norm"]
 
     s = []
@@ -551,7 +700,7 @@ def build_markdown_report(ctx: dict) -> str:
     A(f"| 已修改 | {changed} |")
     A(f"| 未改动 | {unchanged} |")
     A(f"| 需人工确认 | {len(att)} |")
-    A(f"| 按 AI 判断无需三视图 | {len(skip3)} |")
+    A(f"| 纸张类道具（免三视图 + 文字模糊） | {len(paper_items)} |")
     if norm["rows"]:
         A(f"| 规范化（字面 \\\\n / \\\\t 还原） | {norm['rows']} 条，共 {norm['hits']} 处 |")
     A("")
@@ -583,19 +732,27 @@ def build_markdown_report(ctx: dict) -> str:
                 A(f"  - {w}")
     A("")
 
-    # 三、免三视图
-    A(f"## 三、按 AI 判断无需三视图（{len(skip3)} 条）")
+    # 三、纸张类道具
+    A(f"## 三、纸张类道具：不做三视图 + 文字模糊（{len(paper_items)} 条）")
     A("")
-    if not skip3:
+    if not paper_items:
         tip = "（本次未指定 `--skip-three-view`，道具均按三视图处理）" if not ctx.get("skip_requested") else "无。"
         A(tip)
     else:
-        A("纸张/平面类（只有正反两面）或球体/旋转对称类（各角度基本一致）的道具不套三视图排版段，避免生成无意义的侧面/背面。")
+        A("只有纸张/平面类道具（只有正反两面、没有立体多面结构）不做三视图；球体、圆柱等其他道具**一律照做三视图**。")
+        A("纸张类道具改为在提示词最前面加一条「文字处理」规则：纸面/牌面所有文字、数字、签名、盖章一律模糊虚化，"
+          "只保留隐约的字体轮廓与排版痕迹，不出现可辨认的具体内容。")
         A("")
         A("| # | 名称 | ID | 判断理由 | 处理结果 |")
         A("| ---: | --- | --- | --- | --- |")
-        for n, r in enumerate(skip3, 1):
-            done = "已移除原三视图段，恢复原文" if r["action"] == "removed-layout-by-judgment" else "保留原提示词"
+        done_map = {
+            "paper-blur": "已加文字模糊规则，未加三视图",
+            "paper-blur-remove-layout": "已移除原三视图段 + 加文字模糊规则",
+            "paper-remove-layout": "已移除原三视图段（保留文字模糊规则）",
+            "already-applied": "已是纸张处理模式，未改动",
+        }
+        for n, r in enumerate(paper_items, 1):
+            done = done_map.get(r["action"], label_of(r))
             A(f"| {n} | {r['name']} | `{r['id']}` | {r.get('skip_reason', '') or '—'} | {done} |")
     A("")
 
@@ -631,7 +788,7 @@ def build_markdown_report(ctx: dict) -> str:
             A("")
 
     # 五、未改动
-    fixed = [r for r in records if not r["changed"] and r["action"] not in NO_THREE_ACTIONS]
+    fixed = [r for r in records if not r["changed"] and not r.get("paper")]
     A(f"## 五、未改动条目（{len(fixed)} 条）")
     A("")
     if not fixed:
@@ -783,7 +940,7 @@ def build_html_report(ctx: dict) -> str:
     changed = sum(1 for r in records if r["changed"])
     unchanged = len(records) - changed
     att = [r for r in records if attention_reasons(r)]
-    skip3 = [r for r in records if r["action"] in NO_THREE_ACTIONS]
+    paper_items = [r for r in records if r.get("paper")]
     norm = ctx["norm"]
 
     parts = []
@@ -806,7 +963,7 @@ def build_html_report(ctx: dict) -> str:
     A('<nav class="tabs">')
     A('<a href="#overview">总览</a>')
     A(f'<a href="#attention">需人工确认 {len(att)}</a>')
-    A(f'<a href="#skip3">免三视图 {len(skip3)}</a>')
+    A(f'<a href="#paper">纸张类 {len(paper_items)}</a>')
     for kind in KIND_ORDER:
         if per.get(kind):
             n = sum(1 for r in records if r["kind"] == kind and r["changed"])
@@ -823,9 +980,9 @@ def build_html_report(ctx: dict) -> str:
     A(f'<div class="card"><div class="num">{unchanged}</div><div class="lbl">未改动</div></div>')
     A(f'<div class="card{" warn" if att else ""}"><div class="num">{len(att)}</div><div class="lbl">需人工确认</div></div>')
     A('</div>')
-    if skip3:
-        A(f'<p style="color:var(--muted);font-size:13px;margin:0 0 10px">按 AI 判断无需三视图（纸张/平面、球体/旋转对称）：'
-          f'<b>{len(skip3)}</b> 条，见 <a href="#skip3">该清单</a>。</p>')
+    if paper_items:
+        A(f'<p style="color:var(--muted);font-size:13px;margin:0 0 10px">纸张类道具（不做三视图 + 文字模糊）：'
+          f'<b>{len(paper_items)}</b> 条，见 <a href="#paper">该清单</a>。</p>')
     if norm["rows"]:
         A(f'<p style="color:var(--muted);font-size:13px;margin:0 0 10px">规范化：{norm["rows"]} 条提示词里的字面 '
           f'<code>\\n</code> / <code>\\t</code>（共 {norm["hits"]} 处）已还原为真实换行 / 空格。</p>')
@@ -855,18 +1012,25 @@ def build_html_report(ctx: dict) -> str:
         A('</ul>')
     A('</section>')
 
-    # 免三视图
-    A(f'<section id="skip3"><h2>按 AI 判断无需三视图 <span class="count">{len(skip3)} 条</span></h2>')
-    if not skip3:
+    # 纸张类道具
+    A(f'<section id="paper"><h2>纸张类道具：不做三视图 + 文字模糊 <span class="count">{len(paper_items)} 条</span></h2>')
+    if not paper_items:
         tip = '（本次未指定 <code>--skip-three-view</code>，道具均按三视图处理）' if not ctx.get("skip_requested") else '无。'
         A(f'<p class="empty">{tip}</p>')
     else:
-        A('<p style="color:var(--muted);font-size:13px;margin:0 0 8px">纸张/平面类（只有正反两面）或球体/旋转对称类（各角度基本一致）的道具不套三视图排版段，避免生成无意义的侧面/背面。</p>')
+        A('<p style="color:var(--muted);font-size:13px;margin:0 0 8px">只有纸张/平面类道具（只有正反两面、没有立体多面结构）不做三视图；球体、圆柱等其他道具<b>一律照做三视图</b>。'
+          '纸张类道具在最前面加一条「文字处理」规则：纸面/牌面所有文字、数字、签名、盖章一律模糊虚化，只保留隐约的字体轮廓与排版痕迹，不出现可辨认的具体内容。</p>')
         A('<table><thead><tr><th class="n">#</th><th>名称</th><th>ID</th><th>判断理由</th><th>处理结果</th></tr></thead><tbody>')
-        for n, r in enumerate(skip3, 1):
-            done = "已移除原三视图段，恢复原文" if r["action"] == "removed-layout-by-judgment" else "保留原提示词"
+        done_map = {
+            "paper-blur": "已加文字模糊规则，未加三视图",
+            "paper-blur-remove-layout": "已移除原三视图段 + 加文字模糊规则",
+            "paper-remove-layout": "已移除原三视图段（保留文字模糊规则）",
+            "already-applied": "已是纸张处理模式，未改动",
+        }
+        for n, r in enumerate(paper_items, 1):
+            done = done_map.get(r["action"], label_of(r))
             A(f'<tr><td class="n">{n}</td><td>{esc(r["name"])}</td><td><code>{esc(r["id"])}</code></td>'
-              f'<td>{esc(r.get("skip_reason", "") or "—")}</td><td>{done}</td></tr>')
+              f'<td>{esc(r.get("skip_reason", "") or "—")}</td><td>{esc(done)}</td></tr>')
         A('</tbody></table>')
     A('</section>')
 
@@ -892,7 +1056,7 @@ def build_html_report(ctx: dict) -> str:
     A('</section>')
 
     # 未改动
-    fixed = [r for r in records if not r["changed"] and r["action"] not in NO_THREE_ACTIONS]
+    fixed = [r for r in records if not r["changed"] and not r.get("paper")]
     A(f'<section id="unchanged"><h2>未改动条目 <span class="count">{len(fixed)} 条</span></h2>')
     if not fixed:
         A('<p class="empty">无。</p>')
@@ -917,7 +1081,7 @@ def build_html_report(ctx: dict) -> str:
 def print_prop_list(rows):
     """--list-props：列出全部道具 + 疑似免三视图候选，供 AI 逐条判断。"""
     props = [r for r in rows if isinstance(r, dict) and r.get("kind") == "props"]
-    print(f"道具共 {len(props)} 条。带「疑似」的只是关键词提示，最终是否免三视图由 AI 结合名称与提示词判断：")
+    print(f"道具共 {len(props)} 条。带「疑似纸张/平面」的只是关键词提示，最终是否免三视图由 AI 结合名称与提示词判断（只有纸张/平面类才免三视图，其余一律照做三视图）：")
     print("ID\t名称\t疑似类型\t当前状态")
     cand = 0
     for r in props:
@@ -928,8 +1092,8 @@ def print_prop_list(rows):
             cand += 1
         state = "已是三视图排版" if body.startswith(PROP_RULE) or "三视图排版，专业概念设计展示版式" in body else ""
         print(f"{r.get('id', '')}\t{name}\t{'/'.join(tags) or '—'}\t{state}")
-    print(f"疑似候选 {cand} 条；其余 {len(props) - cand} 条一般为立体多面体，仍需三视图。")
-    print("判断为无需三视图的，用 --skip-three-view \"id1=原因,id2=原因\" 传入（也可以用道具名称）。")
+    print(f"疑似纸张候选 {cand} 条；其余 {len(props) - cand} 条为立体道具，仍做三视图。")
+    print("确认是纸张/平面类的，用 --skip-three-view \"id1=原因,id2=原因\" 传入（也可用道具名称）；会改加文字模糊规则、不加三视图。")
     return 0
 
 
@@ -944,7 +1108,7 @@ def main(argv=None):
     ap.add_argument("--keep-prop-conflicts", action="store_true", help="保留道具原句里的冲突禁止项（默认会清理）")
     ap.add_argument("--list-props", action="store_true", help="只列出道具清单与疑似免三视图候选（供 AI 判断），不改写、不写文件")
     ap.add_argument("--skip-three-view", action="append", default=[], metavar="ID[=原因]",
-                    help="AI 判断不需要三视图的道具（纸张/球形等）：ID 或名称，多个用逗号分隔，可写 原因；可重复传")
+                    help="纸张/平面类道具（不做三视图、改加文字模糊规则）：ID 或名称，多个用逗号分隔，可写 原因；可重复传")
     args = ap.parse_args(argv)
 
     in_path = Path(args.input)
@@ -1027,8 +1191,9 @@ def main(argv=None):
             "after": new,
             "changed": original != new,
         }
-        if kind == "props" and rid in skip_map:
-            rec["skip_reason"] = skip_map[rid]
+        if kind == "props" and (rid in skip_map or PAPER_BLUR_RULE in new):
+            rec["paper"] = True
+            rec["skip_reason"] = skip_map.get(rid, "")
         if rec["changed"]:
             if row_normed:
                 rec["warns"].insert(0, "已把字面 \\n / \\t 还原成真实换行/空格")
@@ -1081,10 +1246,15 @@ def main(argv=None):
     print(f"输入：{in_path}")
     print(f"输出：{out_path}")
     print("总数：{} 条（{}）".format(total, " / ".join(f"{k} {v}" for k, v in kind_count.items())))
-    skip3 = [r for r in records if r["action"] in NO_THREE_ACTIONS]
-    print(f"已修改 {changed} 条，未改动 {len(records) - changed} 条（其中按判断免三视图 {len(skip3)} 条），需人工确认 {len(att)} 条")
-    if skip3:
-        print("免三视图（AI 判断）：" + "、".join(f"{r['name']}（{r['id']}，{r.get('skip_reason','')}）" for r in skip3))
+    paper_items = [r for r in records if r.get("paper")]
+    print(f"已修改 {changed} 条，未改动 {len(records) - changed} 条（其中纸张类免三视图 {len(paper_items)} 条），需人工确认 {len(att)} 条")
+    if paper_items:
+        shown = "、".join(
+            f"{r['name']}（{r['id']}{'，' + r['skip_reason'] if r.get('skip_reason') else ''}）"
+            for r in paper_items[:10]
+        )
+        more = f" … 等共 {len(paper_items)} 条，见报告清单" if len(paper_items) > 10 else ""
+        print("纸张类道具（不做三视图 + 文字模糊）：" + shown + more)
     if norm_rows:
         print(f"规范化：{norm_rows} 条提示词里的字面转义符（\\n / \\t 共 {norm_hits} 处）已还原为真实换行/空格")
 
