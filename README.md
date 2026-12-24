@@ -5,7 +5,7 @@
 | 组件 | 位置 | 作用 |
 | --- | --- | --- |
 | Chrome 扩展「漫剧提示词批量工具」 | [`extension/`](extension/) | 在漫剧工坊项目页一键导出全部资产生图提示词为 JSON；改完后再一键写回（只写提示词字段，不出图、不计费） |
-| Skill `manju-asset-prompt-rewriter` | [`skill/manju-asset-prompt-rewriter/`](skill/manju-asset-prompt-rewriter/) | 按《漫剧工坊处理资产提示词》规则批量改写导出的 JSON：人物换【构图】、道具加三视图排版、场景加机位段，输出可直接导回的新 JSON，并生成逐条前后对比的修改报告（HTML + Markdown） |
+| Skill `manju-asset-prompt-rewriter` | [`skill/manju-asset-prompt-rewriter/`](skill/manju-asset-prompt-rewriter/) | 按《漫剧工坊处理资产提示词》规则批量改写导出的 JSON：人物换【构图】、道具先由 AI 判断纸张/球形可免三视图、其余加三视图排版、场景加机位段，输出可直接导回的新 JSON，并生成逐条前后对比的修改报告（HTML + Markdown） |
 
 两个组件是配套使用的：**扩展负责进出，Skill 负责改写**。规则原文（要求文档）单独存放在私有仓库 `short-drama-prompts`，本仓库只放工具与技能。
 
@@ -35,7 +35,10 @@
 或手动运行（Python 3.8+，仅标准库）：
 
 ```bash
-python skill/manju-asset-prompt-rewriter/scripts/rewrite_prompts.py "我闺女会看病-资产提示词-共131个.json"
+# 先列道具，AI 判断哪些纸张/球形道具不需要三视图；把结论用 --skip-three-view 传入
+python skill/manju-asset-prompt-rewriter/scripts/rewrite_prompts.py "我闺女会看病-资产提示词-共131个.json" --list-props
+python skill/manju-asset-prompt-rewriter/scripts/rewrite_prompts.py "我闺女会看病-资产提示词-共131个.json" \
+  --skip-three-view "prop-4=纸质文件,prop-44=球形棉团,prop-45=旋转对称玉镯"
 # → 同目录生成：
 #   我闺女会看病-资产提示词-共131个-已修改.json      （导回插件用）
 #   我闺女会看病-资产提示词-共131个-修改报告.html    （逐条红绿对比，推荐先看）
@@ -73,12 +76,13 @@ python skill/manju-asset-prompt-rewriter/scripts/rewrite_prompts.py "我闺女�
 | 人物 | 无 `【构图】` 标题、构图句嵌在段落里 | 删旧构图句，补 `【构图】` 新块 |
 | 人物 | 残留旧姿态（3/4 侧身、双手交叠等） | 归一为「双臂自然下垂」并清理 3/4 表述 |
 | 道具 | 开头无三视图排版段 | 整段最前面加道具三视图排版段；清理冲突的禁止项 |
+| 道具（纸张/平面、球体/旋转对称） | AI 判断后 `--skip-three-view` 传入 | 不加三视图段、保留原文（已加过的移除恢复），报告单列「按 AI 判断无需三视图」 |
 | 场景 | 开头是旧站位短句 / 无机位段 | 替换或添加规则长机位段 |
 | 全部 | 含字面 `\n` / `\t` | 先还原为真实换行 / 空格，再去行尾空格 |
 
 不改非 `prompt` 字段、不删角色「配饰 / 道具」描写（只在报告里提示人工确认）、不调用任何接口。
 
-每次运行还会产出**修改报告**（`.html` + `.md`）：总览统计、需人工确认清单、按人物/场景/道具分组的逐条前后对比（`-` 改前 / `+` 改后，HTML 版带字符级高亮，可展开折叠、只看需确认）、未改动条目及原因。
+每次运行还会产出**修改报告**（`.html` + `.md`）：总览统计、需人工确认清单、按 AI 判断无需三视图清单（含理由）、按人物/场景/道具分组的逐条前后对比（`-` 改前 / `+` 改后，HTML 版带字符级高亮，可展开折叠、只看需确认）、未改动条目及原因。
 详细规则见 [`skill/manju-asset-prompt-rewriter/references/rules.md`](skill/manju-asset-prompt-rewriter/references/rules.md)。
 
 ---
@@ -106,7 +110,7 @@ manju-asset-toolkit/
 
 ## 版本与发布
 
-- Release 标签：`v1`（首个正式版）。每次发版在 GitHub Releases 附上扩展 zip 与 skill zip，可直接下载。
+- Release 标签：最新 `v1.2`（v1 为首个正式版，v1.1 加修改报告与图标，v1.2 道具免三视图）。每次发版在 GitHub Releases 附上扩展 zip 与 skill zip，可直接下载。
 - 扩展自身版本号在 `extension/manifest.json` 的 `version` 字段；技能改动跟随仓库 tag。
 - 发布前检查：`node --check extension/popup.js extension/injected.js`；用一份真实导出 JSON 跑 `rewrite_prompts.py`，确认 JSON 仅 `rows[].prompt` 变化、报告可打开，再对输出跑一次确认幂等。
 

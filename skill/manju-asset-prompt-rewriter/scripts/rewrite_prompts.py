@@ -48,6 +48,52 @@ SCENE_RULE = (
 PROP_CONFLICTS = ("禁止拼贴与多角度拼图", "禁止角色三视图版式")
 PROP_CONFLICTS_OFF = ("禁止角色三视图版式",)
 
+# 道具里「纸张/平面类」「球体/旋转对称类」不需要三视图的候选词。
+# 只用于 --list-props 给 AI 打提示，是否跳过最终由 AI 逐条判断。
+PAPER_HINTS = (
+    "纸", "信", "文件", "方子", "处方", "病历", "报告", "合同", "协议", "证明", "证", "照", "表",
+    "册", "报", "书", "卡", "档案", "材料", "文书", "裁定", "判决", "令", "单据", "单", "票据", "票",
+    "发票", "收据", "借条", "收条", "传单", "海报", "地图", "卷轴", "钞票", "账", "截图", "清单",
+    "记录", "同意书", "说明书", "标签", "通知", "方案", "原件", "本", "稿", "名片",
+)
+ROUND_HINTS = (
+    "球", "珠", "丸", "苹果", "橘", "橙", "梨", "桃", "西瓜", "柠檬", "玉镯", "手镯", "戒指", "环",
+    "轮胎", "蛋", "灯泡",
+)
+
+
+def guess_prop_type(name: str, prompt: str = ""):
+    """给 --list-props 的疑似标签（只看道具名，仅提示；是否跳过由 AI 逐条判断）。"""
+    name = str(name or "")
+    tags = []
+    if any(k in name for k in PAPER_HINTS if not (k == "书" and "书包" in name)):
+        tags.append("疑似纸张/平面")
+    if any(k in name for k in ROUND_HINTS):
+        tags.append("疑似球体/旋转对称")
+    return tags
+
+
+NO_THREE_ACTIONS = ("skip-three-view", "removed-layout-by-judgment")
+
+
+def parse_skip_specs(specs):
+    """把 --skip-three-view 的多个值展开为 {ID 或 名称: 原因}。"""
+    out = {}
+    for chunk in specs or []:
+        for item in re.split(r"[,，\n]+", chunk or ""):
+            item = item.strip()
+            if not item:
+                continue
+            key, reason = item, "AI 判断纸张/球形，各角度基本一致，无需三视图"
+            for sep in ("=", "：", ":"):
+                if sep in item:
+                    k, r = item.split(sep, 1)
+                    if k.strip() and r.strip():
+                        key, reason = k.strip(), r.strip()
+                    break
+            out[key] = reason
+    return out
+
 # 人物旧构图（嵌在段落里、没有【构图】标题时用）：
 # 覆盖“左侧为…。（/；）右侧为…。”这一到两句（有的中间是句号，如“表情平静。右侧为全身三视图…”）
 COMP_EMBED = re.compile(
@@ -185,8 +231,17 @@ def modify_character(prompt: str):
     return out, action, warns + ["未找到旧构图段，已直接追加【构图】"]
 
 
-def modify_prop(prompt: str):
+def modify_prop(prompt: str, skip_reason: str = ""):
+    """skip_reason 非空 = AI 判断该道具不需要三视图：不加排版段，保留原文；
+    如果原文已是本脚本加过三视图版的产物，则把那段移除恢复原文。"""
     p = prompt or ""
+    if skip_reason:
+        if p.startswith(PROP_RULE):
+            body = p[len(PROP_RULE):].lstrip("\n")
+            return body, "removed-layout-by-judgment", [
+                f"AI 判断无需三视图（{skip_reason}），已移除原先加上的三视图排版段"
+            ]
+        return p, "skip-three-view", [f"AI 判断无需三视图（{skip_reason}），保留原提示词"]
     if "三视图排版，专业概念设计展示版式" in p:
         return p, "already-applied", []
     body = p.lstrip("\n")
@@ -266,6 +321,8 @@ ACTION_LABELS = {
     "prepend-layout-paragraph": "开头加三视图排版段",
     "replace-standing-line": "替换旧站位句",
     "prepend-scene-rule": "开头加机位段",
+    "skip-three-view": "按判断无需三视图（保留原文）",
+    "removed-layout-by-judgment": "按判断无需三视图（移除原三视图段）",
 }
 
 ACTION_DESC = {
@@ -279,6 +336,8 @@ ACTION_DESC = {
     "prepend-layout-paragraph": "在整段最前面加上「三视图排版」段，并清理了冲突的禁止项",
     "replace-standing-line": "把开头的旧站位短句替换成规则里的长机位段",
     "prepend-scene-rule": "在整段最前面加上机位段「观察者位于场景正前方入口开阔处…」",
+    "skip-three-view": "AI 判断该道具为纸张/平面类或球体/旋转对称类，各角度基本一致，不需要三视图；原提示词保持不变",
+    "removed-layout-by-judgment": "AI 判断该道具不需要三视图，已移除此前加上的三视图排版段，恢复原提示词",
 }
 
 ATTENTION_MARKS = ("仍含", "未找到", "跳过", "占位", "建议人工")
@@ -472,6 +531,7 @@ def build_markdown_report(ctx: dict) -> str:
     changed = sum(1 for r in records if r["changed"])
     unchanged = len(records) - changed
     att = [r for r in records if attention_reasons(r)]
+    skip3 = [r for r in records if r["action"] in NO_THREE_ACTIONS]
     norm = ctx["norm"]
 
     s = []
@@ -491,6 +551,7 @@ def build_markdown_report(ctx: dict) -> str:
     A(f"| 已修改 | {changed} |")
     A(f"| 未改动 | {unchanged} |")
     A(f"| 需人工确认 | {len(att)} |")
+    A(f"| 按 AI 判断无需三视图 | {len(skip3)} |")
     if norm["rows"]:
         A(f"| 规范化（字面 \\\\n / \\\\t 还原） | {norm['rows']} 条，共 {norm['hits']} 处 |")
     A("")
@@ -522,8 +583,24 @@ def build_markdown_report(ctx: dict) -> str:
                 A(f"  - {w}")
     A("")
 
-    # 三、逐条对比
-    A("## 三、逐条改动对比")
+    # 三、免三视图
+    A(f"## 三、按 AI 判断无需三视图（{len(skip3)} 条）")
+    A("")
+    if not skip3:
+        tip = "（本次未指定 `--skip-three-view`，道具均按三视图处理）" if not ctx.get("skip_requested") else "无。"
+        A(tip)
+    else:
+        A("纸张/平面类（只有正反两面）或球体/旋转对称类（各角度基本一致）的道具不套三视图排版段，避免生成无意义的侧面/背面。")
+        A("")
+        A("| # | 名称 | ID | 判断理由 | 处理结果 |")
+        A("| ---: | --- | --- | --- | --- |")
+        for n, r in enumerate(skip3, 1):
+            done = "已移除原三视图段，恢复原文" if r["action"] == "removed-layout-by-judgment" else "保留原提示词"
+            A(f"| {n} | {r['name']} | `{r['id']}` | {r.get('skip_reason', '') or '—'} | {done} |")
+    A("")
+
+    # 四、逐条对比
+    A("## 四、逐条改动对比")
     A("")
     A("> 对比块里 `-` 开头是**修改前**，`+` 开头是**修改后**；不带符号的行是未变化的上下文，`⋯ 中间 N 行未变` 表示省略的相同内容。"
       "原提示词里若含字面 `\\n`，对比时按真实换行展开对齐。")
@@ -553,9 +630,9 @@ def build_markdown_report(ctx: dict) -> str:
             A(diff_md(r["diff"]))
             A("")
 
-    # 四、未改动
-    fixed = [r for r in records if not r["changed"]]
-    A(f"## 四、未改动条目（{len(fixed)} 条）")
+    # 五、未改动
+    fixed = [r for r in records if not r["changed"] and r["action"] not in NO_THREE_ACTIONS]
+    A(f"## 五、未改动条目（{len(fixed)} 条）")
     A("")
     if not fixed:
         A("无。")
@@ -706,6 +783,7 @@ def build_html_report(ctx: dict) -> str:
     changed = sum(1 for r in records if r["changed"])
     unchanged = len(records) - changed
     att = [r for r in records if attention_reasons(r)]
+    skip3 = [r for r in records if r["action"] in NO_THREE_ACTIONS]
     norm = ctx["norm"]
 
     parts = []
@@ -728,6 +806,7 @@ def build_html_report(ctx: dict) -> str:
     A('<nav class="tabs">')
     A('<a href="#overview">总览</a>')
     A(f'<a href="#attention">需人工确认 {len(att)}</a>')
+    A(f'<a href="#skip3">免三视图 {len(skip3)}</a>')
     for kind in KIND_ORDER:
         if per.get(kind):
             n = sum(1 for r in records if r["kind"] == kind and r["changed"])
@@ -744,6 +823,9 @@ def build_html_report(ctx: dict) -> str:
     A(f'<div class="card"><div class="num">{unchanged}</div><div class="lbl">未改动</div></div>')
     A(f'<div class="card{" warn" if att else ""}"><div class="num">{len(att)}</div><div class="lbl">需人工确认</div></div>')
     A('</div>')
+    if skip3:
+        A(f'<p style="color:var(--muted);font-size:13px;margin:0 0 10px">按 AI 判断无需三视图（纸张/平面、球体/旋转对称）：'
+          f'<b>{len(skip3)}</b> 条，见 <a href="#skip3">该清单</a>。</p>')
     if norm["rows"]:
         A(f'<p style="color:var(--muted);font-size:13px;margin:0 0 10px">规范化：{norm["rows"]} 条提示词里的字面 '
           f'<code>\\n</code> / <code>\\t</code>（共 {norm["hits"]} 处）已还原为真实换行 / 空格。</p>')
@@ -773,6 +855,21 @@ def build_html_report(ctx: dict) -> str:
         A('</ul>')
     A('</section>')
 
+    # 免三视图
+    A(f'<section id="skip3"><h2>按 AI 判断无需三视图 <span class="count">{len(skip3)} 条</span></h2>')
+    if not skip3:
+        tip = '（本次未指定 <code>--skip-three-view</code>，道具均按三视图处理）' if not ctx.get("skip_requested") else '无。'
+        A(f'<p class="empty">{tip}</p>')
+    else:
+        A('<p style="color:var(--muted);font-size:13px;margin:0 0 8px">纸张/平面类（只有正反两面）或球体/旋转对称类（各角度基本一致）的道具不套三视图排版段，避免生成无意义的侧面/背面。</p>')
+        A('<table><thead><tr><th class="n">#</th><th>名称</th><th>ID</th><th>判断理由</th><th>处理结果</th></tr></thead><tbody>')
+        for n, r in enumerate(skip3, 1):
+            done = "已移除原三视图段，恢复原文" if r["action"] == "removed-layout-by-judgment" else "保留原提示词"
+            A(f'<tr><td class="n">{n}</td><td>{esc(r["name"])}</td><td><code>{esc(r["id"])}</code></td>'
+              f'<td>{esc(r.get("skip_reason", "") or "—")}</td><td>{done}</td></tr>')
+        A('</tbody></table>')
+    A('</section>')
+
     # 逐条对比
     A('<section id="changes"><h2>逐条改动对比</h2>')
     A('<div class="toolbar">')
@@ -795,7 +892,7 @@ def build_html_report(ctx: dict) -> str:
     A('</section>')
 
     # 未改动
-    fixed = [r for r in records if not r["changed"]]
+    fixed = [r for r in records if not r["changed"] and r["action"] not in NO_THREE_ACTIONS]
     A(f'<section id="unchanged"><h2>未改动条目 <span class="count">{len(fixed)} 条</span></h2>')
     if not fixed:
         A('<p class="empty">无。</p>')
@@ -817,6 +914,25 @@ def build_html_report(ctx: dict) -> str:
     return "\n".join(parts)
 
 
+def print_prop_list(rows):
+    """--list-props：列出全部道具 + 疑似免三视图候选，供 AI 逐条判断。"""
+    props = [r for r in rows if isinstance(r, dict) and r.get("kind") == "props"]
+    print(f"道具共 {len(props)} 条。带「疑似」的只是关键词提示，最终是否免三视图由 AI 结合名称与提示词判断：")
+    print("ID\t名称\t疑似类型\t当前状态")
+    cand = 0
+    for r in props:
+        name = str(r.get("name") or "")
+        body = str(r.get("prompt") or "")
+        tags = guess_prop_type(name, body)
+        if tags:
+            cand += 1
+        state = "已是三视图排版" if body.startswith(PROP_RULE) or "三视图排版，专业概念设计展示版式" in body else ""
+        print(f"{r.get('id', '')}\t{name}\t{'/'.join(tags) or '—'}\t{state}")
+    print(f"疑似候选 {cand} 条；其余 {len(props) - cand} 条一般为立体多面体，仍需三视图。")
+    print("判断为无需三视图的，用 --skip-three-view \"id1=原因,id2=原因\" 传入（也可以用道具名称）。")
+    return 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="按漫剧工坊资产提示词规则改写导出 JSON 的提示词，并生成修改报告")
     ap.add_argument("input", help="插件导出的提示词 JSON 路径")
@@ -826,6 +942,9 @@ def main(argv=None):
     ap.add_argument("--no-html", action="store_true", help="不生成 HTML 报告（只生成 Markdown）")
     ap.add_argument("--no-report", action="store_true", help="不生成任何报告文件（只在终端打印摘要）")
     ap.add_argument("--keep-prop-conflicts", action="store_true", help="保留道具原句里的冲突禁止项（默认会清理）")
+    ap.add_argument("--list-props", action="store_true", help="只列出道具清单与疑似免三视图候选（供 AI 判断），不改写、不写文件")
+    ap.add_argument("--skip-three-view", action="append", default=[], metavar="ID[=原因]",
+                    help="AI 判断不需要三视图的道具（纸张/球形等）：ID 或名称，多个用逗号分隔，可写 原因；可重复传")
     args = ap.parse_args(argv)
 
     in_path = Path(args.input)
@@ -839,11 +958,31 @@ def main(argv=None):
         print("不是有效的提示词导出 JSON（缺少 rows 数组）", file=sys.stderr)
         return 2
 
+    rows = data["rows"]
+
+    if args.list_props:
+        return print_prop_list(rows)
+
+    skip_entries = parse_skip_specs(args.skip_three_view)
+    skip_map = {}
+    if skip_entries:
+        matched = set()
+        for r in rows:
+            if not isinstance(r, dict) or r.get("kind") != "props":
+                continue
+            for key in (str(r.get("id") or ""), str(r.get("name") or "")):
+                if key and key in skip_entries:
+                    skip_map[str(r.get("id") or "")] = skip_entries[key]
+                    matched.add(key)
+        missing = [k for k in skip_entries if k not in matched]
+        if missing:
+            print("以下 --skip-three-view 条目没有匹配到任何道具：" + "、".join(missing), file=sys.stderr)
+            return 2
+
     global PROP_CONFLICTS
     if args.keep_prop_conflicts:
         PROP_CONFLICTS = PROP_CONFLICTS_OFF
 
-    rows = data["rows"]
     snapshot = [dict(r) for r in rows]
 
     kind_count = Counter()
@@ -871,7 +1010,9 @@ def main(argv=None):
         elif kind == "scenes":
             new, action, warns = modify_scene(prompt)
         elif kind == "props":
-            new, action, warns = modify_prop(prompt)
+            rid = str(row.get("id") or "")
+            skip_reason = skip_map.get(rid)
+            new, action, warns = modify_prop(prompt, skip_reason or "")
         else:
             continue
         rows[i]["prompt"] = new
@@ -886,6 +1027,8 @@ def main(argv=None):
             "after": new,
             "changed": original != new,
         }
+        if kind == "props" and rid in skip_map:
+            rec["skip_reason"] = skip_map[rid]
         if rec["changed"]:
             if row_normed:
                 rec["warns"].insert(0, "已把字面 \\n / \\t 还原成真实换行/空格")
@@ -920,6 +1063,7 @@ def main(argv=None):
         "per": per,
         "total": total,
         "norm": {"rows": norm_rows, "hits": norm_hits},
+        "skip_requested": bool(skip_map),
     }
 
     md_path = html_path = None
@@ -937,7 +1081,10 @@ def main(argv=None):
     print(f"输入：{in_path}")
     print(f"输出：{out_path}")
     print("总数：{} 条（{}）".format(total, " / ".join(f"{k} {v}" for k, v in kind_count.items())))
-    print(f"已修改 {changed} 条，未改动 {len(records) - changed} 条，需人工确认 {len(att)} 条")
+    skip3 = [r for r in records if r["action"] in NO_THREE_ACTIONS]
+    print(f"已修改 {changed} 条，未改动 {len(records) - changed} 条（其中按判断免三视图 {len(skip3)} 条），需人工确认 {len(att)} 条")
+    if skip3:
+        print("免三视图（AI 判断）：" + "、".join(f"{r['name']}（{r['id']}，{r.get('skip_reason','')}）" for r in skip3))
     if norm_rows:
         print(f"规范化：{norm_rows} 条提示词里的字面转义符（\\n / \\t 共 {norm_hits} 处）已还原为真实换行/空格")
 
