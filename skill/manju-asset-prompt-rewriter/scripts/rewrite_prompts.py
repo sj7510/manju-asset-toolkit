@@ -24,12 +24,16 @@ from pathlib import Path
 # 人物：无【禁止项】时替换【构图】用的四行；有【禁止项】时整段插到它上面
 CHAR_LINES = [
     "画面左侧40%为人物正脸特写，五官清晰，表情自然，直视镜头。",
-    "画面右侧60%从左到右依次排列人物正视图、90度侧视图、背视图。正视图与侧视图去头，从衣领开始展示，背视图保留完整头部及发型。",
+    # 2026-12-25 起不再要求去头：正/侧视图与背视图一样保留完整头部及发型
+    "画面右侧60%从左到右依次排列人物正视图、90度侧视图、背视图。",
     "人物自然站立，双臂自然下垂，双脚平行，三视图等比例、等间距、肩线对齐、脚底对齐，服装保持一致。",
     "去除所有配饰及手持道具，禁止佩戴任何首饰、手表、眼镜、包袋等配饰，不手持任何物品；无文字、无商标、无水印、无违禁物品，禁止人物重叠、遮挡、裁脚。背景纯白，无分割线，无条纹。",
 ]
 CHAR_BLOCK = "\n\n".join(CHAR_LINES)
 CHAR_SECTION = "【构图】16:9横构图。" + CHAR_LINES[0] + "\n\n" + "\n\n".join(CHAR_LINES[1:])
+
+# 旧版构图里的去头句（v1.6 及以前生成的人物提示词含此句，重跑时自动去掉）
+OLD_HEAD_CUT = "正视图与侧视图去头，从衣领开始展示，背视图保留完整头部及发型。"
 
 # 道具：加在整段最前面
 PROP_RULE = (
@@ -465,6 +469,10 @@ def cleanup_character(p: str):
     """已是新版的人物提示词，仍可能残留旧句 / 旧禁止句。返回 (文本, 提示列表)。"""
     warns = []
     out = p
+    if OLD_HEAD_CUT in out:
+        # 只删这一句，其余文字与标点原样保留，避免顺带改动其它内容
+        out = out.replace(OLD_HEAD_CUT, "", 1)
+        warns.append("已去掉旧构图里的去头句（「正视图与侧视图去头，从衣领开始展示，背视图保留完整头部及发型」）")
     if "证件照" in out:
         cut = COMP_EMBED.sub("", out, count=1)
         if cut != out:
@@ -502,7 +510,7 @@ def modify_character(prompt: str):
     acc_warn = f"已删除配饰/手持道具描写 {acc_n} 处（{'、'.join(acc_items)}）" if acc_n else ""
 
     # 幂等：已经改过就不再套规则；但仍清理残留的旧句/旧姿态/配饰
-    if "画面左侧40%为人物正脸特写" in base and "正视图与侧视图去头，从衣领开始展示" in base:
+    if "画面左侧40%为人物正脸特写" in base and "画面右侧60%从左到右依次排列人物正视图、90度侧视图、背视图" in base:
         out, warns = cleanup_character(base)
         extra = ([acc_warn] if acc_warn else []) + list(warns)
         extra.extend(w for w in char_warnings(out) if not w.startswith("残留旧"))
@@ -716,7 +724,7 @@ ACTION_DESC = {
     "insert-before-forbidden": "把人物三视图四行提示词整段插入【禁止项】之前",
     "replace-composition-section": "把原【构图】整段替换为新的四行人物三视图提示词",
     "replace-embedded-composition": "删除段落里内嵌的旧构图句，并在原段落末尾补上【构图】新块",
-    "already-applied-cleanup": "已是新版人物提示词，仅清理了残留的旧构图句 / 旧姿态",
+    "already-applied-cleanup": "已是新版人物提示词，仅清理了残留的旧构图句 / 旧姿态 / 去头句",
     "append-composition-fallback": "没有找到旧构图段，直接把【构图】新块追加到末尾，请人工检查",
     "skipped-placeholder": "提示词过短或不像人物设定（疑似占位），保持原样",
     "already-applied": "已经是新版提示词，无需改动",
