@@ -112,7 +112,7 @@ manju-asset-toolkit/
 
 ## 版本与发布
 
-- Release 标签：最新 `v1.5`（v1 首个正式版；v1.1 加修改报告与扩展图标；v1.2 道具免三视图；v1.3 只有纸张类不做三视图+文字模糊、人物禁止一切配饰；v1.4 电子类黑屏+无商业 logo；v1.5 电子类逐句删除原文亮屏/显示内容描写）。每次发版在 GitHub Releases 附上扩展 zip 与 skill zip，可直接下载。
+- Release 标签：最新 `v1.6`（v1 首个正式版；v1.1 加修改报告与扩展图标；v1.2 道具免三视图；v1.3 只有纸张类不做三视图+文字模糊、人物禁止一切配饰；v1.4 电子类黑屏+无商业 logo；v1.5 电子类逐句删除原文亮屏/显示内容描写；v1.6 人物配饰清理兼容列表写法与否定语境）。每次发版在 GitHub Releases 附上扩展 zip 与 skill zip，可直接下载。
 - 扩展自身版本号在 `extension/manifest.json` 的 `version` 字段；技能改动跟随仓库 tag。
 - 发布前检查：`node --check extension/popup.js extension/injected.js`；用一份真实导出 JSON 跑 `rewrite_prompts.py`，确认 JSON 仅 `rows[].prompt` 变化、报告可打开，再对输出跑一次确认幂等。
 
